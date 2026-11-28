@@ -110,7 +110,10 @@ async function setActionPointer(redisClient, uuid, actionPointerId) {
     await redisClient.hSet(`Game:${uuid}`, `LastActionId`, actionPointerId);
 }
 
+// Stamps the action with its id (the game's version, = ActionPointer once it is set) before it is
+// stored and broadcast: clients send it back with their moves so a stale move is refused.
 async function setAction(redisClient, uuid, actionId, action) {
+    action.actionId = Number(actionId);
     await redisClient.hSet(`Game:${uuid}`, `Action:${actionId}`, JSON.stringify(action));
 }
 
@@ -193,6 +196,20 @@ async function setNextPlayer(redisClient, consul, gameUUID, currentUser) {
 async function emitCloseBubbles(io, gameUUID, select1, select2) {
     io.to(gameUUID).emit('closeBubbles', {
         firstBubbleId: Number(select1), secondBubbleId: Number(select2)
+    });
+}
+
+// Broadcasts a new action as a change, not as the whole board: the pairs it found (`matched`, the
+// openBubbles added since `previousOpened`) and the number of found bubbles (`opened`), so a client
+// can check that it has every earlier pair and asks for the board again (join) if not. A client that
+// joins gets the whole action, with openBubbles (see joinServer).
+function emitGameAction(io, gameUUID, action, previousOpened) {
+    io.to(gameUUID).emit('gameAction', {
+        actionId: action.actionId,
+        requestedBubbles: action.requestedBubbles,
+        sender: action.sender && playerRef(action.sender),
+        matched: action.openBubbles.slice(previousOpened),
+        opened: action.openBubbles.length
     });
 }
 
@@ -361,6 +378,7 @@ module.exports = {
     setBotLastSuccessfulAttempt,
     emitCloseBubbles,
     emitOpenBubbles,
+    emitGameAction,
     addGameJWTsToRedis,
     addGameWebSocketsToRedis,
     getGameWebSocketsFromRedis,

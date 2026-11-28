@@ -6,17 +6,17 @@ const {
     getAction,
     getGameArea,
     emitOpenBubbles,
+    emitGameAction,
     setActionPointer,
     emitCloseBubbles,
     setAction,
     setNextPlayer,
     getLobbyData,
-    getGamePlayers,
     isDebugGame,
     getAutoplayCounter,
     setAutoplayCounter
 } = require("../utils/getGameData");
-const {findProbability} = require("./botChance");
+const {findProbability, findProgress} = require("./botChance");
 const {recordEvent, playerRef} = require("../utils/gameEvents");
 
 function pseudoRandomChoice(lastSuccessfulAttempt) {
@@ -139,7 +139,11 @@ async function performBotActions(io, redisClient, consul, data, rabbitMQChannel,
 
             await setAutoplayCounter(redisClient, data.gameUUID, mover, move.attempt);
             // Clients show each bot's progress towards a guaranteed find; it changes after every bot move.
-            io.to(data.gameUUID).emit('playerList', await getGamePlayers(redisClient, consul, data.gameUUID));
+            // Only that value is sent, the player list itself does not change (it comes on join and
+            // when a seat changes). Humans played automatically in debug mode show no progress.
+            if (mover.type === "Bot") {
+                io.to(data.gameUUID).emit('botProgress', {id: mover.id, findProgress: findProgress(move.attempt)});
+            }
 
             const pointer = await getActionPointer(redisClient, data.gameUUID);
             const lastAction = await getAction(redisClient, data.gameUUID, pointer);
@@ -156,7 +160,7 @@ async function performBotActions(io, redisClient, consul, data, rabbitMQChannel,
 
             await setAction(redisClient, data.gameUUID, pointer + 1, botAction);
             await setActionPointer(redisClient, data.gameUUID, pointer + 1);
-            io.to(data.gameUUID).emit('gameAction', botAction);
+            emitGameAction(io, data.gameUUID, botAction, lastAction ? lastAction.openBubbles.length : 0);
 
             if (isPair) return botAction.openBubbles.length < 100;
 

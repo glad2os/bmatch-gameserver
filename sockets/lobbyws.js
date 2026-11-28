@@ -14,6 +14,7 @@ const {
     getLobbyFromWsSocket,
     getLobbyUUID
 } = require("../utils/getLobbyData");
+const {tokenOf} = require("../utils/socketAuth");
 
 
 function join(io, socket, consul, redisClient) {
@@ -30,7 +31,7 @@ function join(io, socket, consul, redisClient) {
                 let lobbyData = await fetchLobbyDataAndPlayers(redisClient, lobbyId);
 
                 if (data.type === "Bot") {
-                    const admin = await extractAndVerifyJWT(data.token, consul, redisClient);
+                    const admin = await extractAndVerifyJWT(tokenOf(socket, data), consul, redisClient);
                     if (!lobbyData.players.some(player => player.id === admin.id && player.type === "Admin")) {
                         throw new Error("Only the lobby admin can add bots");
                     }
@@ -53,7 +54,7 @@ function join(io, socket, consul, redisClient) {
                     throw new Error("Lobby is full");
                 }
 
-                let currentUser = await extractAndVerifyJWT(data.token, consul, redisClient);
+                let currentUser = await extractAndVerifyJWT(tokenOf(socket, data), consul, redisClient);
 
                 if (!currentUser.id) {
                     throw new Error("Not able to parse user-id");
@@ -146,7 +147,7 @@ function disconnectLobby(io, socket, redisClient) {
 function generateGame(io, socket, redisClient, consul) {
     socket.on('generateGame', async (data = {}) => {
         try {
-            let currentUser = await extractAndVerifyJWT(data.token, consul, redisClient);
+            let currentUser = await extractAndVerifyJWT(tokenOf(socket, data), consul, redisClient);
             let lobbyId = await getLobbyFromWsSocket(socket.id, redisClient);
 
             if (lobbyId == null) {
