@@ -1,11 +1,11 @@
-const {getPostgresConfig} = require("../config/config");
+const {postgresConfig} = require("../config/config");
 const {fetchUserById} = require("./getPostgresqlUserData");
 
-async function getCachedUserProfile(redisClient, consul, userId) {
+async function getCachedUserProfile(redisClient, userId) {
     const key = `gameserver:user:${userId}`;
     const cached = await redisClient.get(key);
     if (cached) return JSON.parse(cached);
-    const user = await fetchUserById(userId, await getPostgresConfig(consul));
+    const user = await fetchUserById(userId, postgresConfig);
     if (!user) throw new Error("User not found");
     const profile = {id: user.id, username: user.username, mmr: user.mmr};
     await redisClient.set(key, JSON.stringify(profile), {EX: 3600});

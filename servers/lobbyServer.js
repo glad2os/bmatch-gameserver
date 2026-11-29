@@ -5,7 +5,7 @@ const { joinLobby, disconnectLobby, generateGame } = require("./../sockets/lobby
 const http = require("http");
 const useTLS = process.env.USE_TLS === 'true';
 
-function startLobbyServer(app, options, consul, redisClient) {
+function startLobbyServer(app, options, redisClient) {
     const server = useTLS
         ? https.createServer(options, app)
         : http.createServer(app);
@@ -22,9 +22,9 @@ function startLobbyServer(app, options, consul, redisClient) {
     io.use(socketAuth);
 
     io.on('connection', socket => {
-        joinLobby(io, socket, consul, redisClient);
+        joinLobby(io, socket, redisClient);
         disconnectLobby(io, socket, redisClient);
-        generateGame(io, socket, redisClient, consul)
+        generateGame(io, socket, redisClient)
     });
 
     server.listen(8004, () => {
