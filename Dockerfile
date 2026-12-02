@@ -1,5 +1,8 @@
 FROM node:24-alpine
 
+# The upstream image lags behind Alpine security fixes (e.g. OpenSSL); pull them in at build time.
+RUN apk upgrade --no-cache
+
 ENV NODE_ENV=production
 WORKDIR /usr/src/app
 
