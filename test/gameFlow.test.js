@@ -50,7 +50,6 @@ function environment() {
     };
     const events = [];
     const io = {to: target => ({emit: (name, value) => events.push({target, name, value})})};
-    const consul = {catalog: {service: {nodes: async () => [{ServiceAddress: 'postgres', ServicePort: 5432}]}}};
     const channel = {publish() {}, ack() {}, consume: async (queue, handler) => { channel.consumer = handler; }};
     const socket = id => ({id, handlers: {}, on(name, handler) { this.handlers[name] = handler; }, join: async () => {}});
     async function user(id) {
@@ -68,7 +67,7 @@ function environment() {
         });
         await redis.expire('Game:game', 21600);
     }
-    return {redis, io, consul, channel, socket, user, game, events, ttls};
+    return {redis, io, channel, socket, user, game, events, ttls};
 }
 
 // No external database is required; cached safe profiles exercise real JWT/auth paths.
@@ -82,8 +81,8 @@ test('four simultaneous human joins persist; fifth and unauthorized bot are reje
     for (let id = 1; id <= 5; id++) {
         const token = await e.user(id);
         const socket = e.socket(`ws${id}`);
-        joinLobby(e.io, socket, e.consul, e.redis);
-        generateGame(e.io, socket, e.redis, e.consul);
+        joinLobby(e.io, socket, e.redis);
+        generateGame(e.io, socket, e.redis);
         clients.push({socket, token});
     }
     await Promise.all(clients.slice(0, 4).map(({socket, token}) => socket.handlers.join({lobbyID: 'player1#1000-3000', token})));
@@ -104,7 +103,7 @@ test('four simultaneous human joins persist; fifth and unauthorized bot are reje
 test('simultaneous repeated clicks cannot create a matched pair', async () => {
     const e = environment(); await e.game();
     const token = await e.user(1); const socket = e.socket('ws1');
-    openedBubble(e.io, socket, e.consul, e.redis, e.channel);
+    openedBubble(e.io, socket, e.redis, e.channel);
     await Promise.all([0, 0, 0].map(bubbleId => socket.handlers.sendOpenedBubble({token, gameUUID: 'game', bubbleId})));
     const action = JSON.parse(await e.redis.hGet('Game:game', 'Action:1'));
     assert.deepEqual(action.openBubbles, []);
@@ -123,8 +122,8 @@ test('pause rejects spectators, stops timer, resumes remainder and uses per-user
     const e = environment(); await e.game();
     const player = e.socket('player'); const guest = e.socket('guest');
     const token = await e.user(1); const token2 = await e.user(2); const guestToken = await e.user(3);
-    userPause(e.io, player, e.consul, e.redis, e.channel);
-    userPause(e.io, guest, e.consul, e.redis, e.channel);
+    userPause(e.io, player, e.redis, e.channel);
+    userPause(e.io, guest, e.redis, e.channel);
     await setTimer(e.channel, e.redis, 'game', 17);
     await guest.handlers.userPause({token: guestToken, gameUUID: 'game'});
     assert.equal(await e.redis.hGet('Game:game', 'GameUserPaused'), null);
@@ -142,7 +141,7 @@ test('pause rejects spectators, stops timer, resumes remainder and uses per-user
 test('stale timers are ignored; timeouts skip turns until the game has been idle for the limit', async () => {
     const e = environment(); await e.game(); await e.user(1); await e.user(2);
     let acks = 0; e.channel.ack = () => acks++;
-    await listenForExpiredMessages(e.io, e.redis, e.channel, e.consul);
+    await listenForExpiredMessages(e.io, e.redis, e.channel);
     const fire = async () => {
         const turnId = Number(await e.redis.hGet('Game:game', 'TurnId'));
         await e.channel.consumer({content: Buffer.from(JSON.stringify({gameUUID: 'game', turnId}))});
@@ -159,7 +158,7 @@ test('stale timers are ignored; timeouts skip turns until the game has been idle
     await e.redis.hSet('Game:game', 'LastMoveAt', String(Date.now() - idleGameTimeoutMs - 1000));
     const inserts = replayInserts().length;
     await fire();
-    await endGame(e.io, e.redis, e.channel, e.consul, 'game');
+    await endGame(e.io, e.redis, e.channel, 'game');
     assert.equal(acks, 8);
     // An abandoned game is not recorded and is removed from Redis.
     assert.equal(await e.redis.exists('Game:game'), 0);
@@ -173,8 +172,8 @@ test('chat is delivered while the game lock is held', async () => {
     const token = await e.user(1); const guestToken = await e.user(3);
     await e.redis.hSet('Game:game', 'PlayersSockets', JSON.stringify(['ws1']));
     const socket = e.socket('ws1'); const guest = e.socket('guest');
-    chatMessage(e.io, socket, e.consul, e.redis);
-    chatMessage(e.io, guest, e.consul, e.redis);
+    chatMessage(e.io, socket, e.redis);
+    chatMessage(e.io, guest, e.redis);
     let release;
     const held = withGameLock('game', () => new Promise(resolve => { release = resolve; }));
     await socket.handlers.chatMessage({gameUUID: 'game', token, message: 'hi', username: 'spoofed'});
@@ -196,7 +195,7 @@ test('bot turn runs in the background and does not hold the game lock between cl
     });
     const published = [];
     e.channel.publish = (exchange, route, content) => published.push(JSON.parse(content));
-    await listenForExpiredMessages(e.io, e.redis, e.channel, e.consul);
+    await listenForExpiredMessages(e.io, e.redis, e.channel);
     await setTimer(e.channel, e.redis, 'game', 30);
 
     // Player 1 times out; the handler hands the turn to the bot and returns without waiting for it.
@@ -236,7 +235,7 @@ test('bot turn runs in the background and does not hold the game lock between cl
 test('guests receive action zero and disconnect removes socket tracking', async () => {
     const e = environment(); await e.game(); await e.user(1); await e.user(2);
     const socket = e.socket('guest');
-    joinServer(e.io, socket, e.consul, e.redis, e.channel);
+    joinServer(e.io, socket, e.redis, e.channel);
     disconnectServer(e.io, socket, e.redis);
     await socket.handlers.join({gameUUID: 'game'});
     assert.ok(e.events.some(event => event.name === 'gameAction' && event.value.openBubbles.length === 0));
@@ -248,8 +247,8 @@ test('guests receive action zero and disconnect removes socket tracking', async 
 test('authentication has the same UserId before and after cache creation', async () => {
     const e = environment(); await e.game(); const token = await e.user(1);
     const data = {token, gameUUID: 'game'}; const socket = e.socket('ws1');
-    const first = await handleUserAuthentication(e.io, data, socket, e.redis, e.consul);
-    const cached = await handleUserAuthentication(e.io, data, socket, e.redis, e.consul);
+    const first = await handleUserAuthentication(e.io, data, socket, e.redis);
+    const cached = await handleUserAuthentication(e.io, data, socket, e.redis);
     assert.deepEqual(first, cached);
     assert.equal(first.UserId, 1);
     assert.equal(JSON.parse(await e.redis.hGet('Game:game', 'LobbyData')).readyPlayers, 1);
@@ -263,7 +262,7 @@ test('a player who is still in a running game is offered that game instead of jo
     Pool.prototype.query = async () => ({rows: [{status: 'IN_GAME'}]});
     try {
         const socket = e.socket('ws1');
-        joinLobby(e.io, socket, e.consul, e.redis);
+        joinLobby(e.io, socket, e.redis);
         await socket.handlers.join({lobbyID: 'player2#1000-3000', token});
         assert.deepEqual(e.events.at(-1), {target: 'ws1', name: 'activeGame', value: {uuid: 'game'}});
         assert.equal(await e.redis.hGet('Lobby:player2#1000-3000', 'Players'), null);
@@ -276,8 +275,8 @@ test('leaving on your turn closes the first pick and a bot takes your seat and t
     const e = environment(); await e.game();
     const token = await e.user(1); await e.user(2);
     const socket = e.socket('ws1');
-    openedBubble(e.io, socket, e.consul, e.redis, e.channel);
-    leaveGame(e.io, socket, e.consul, e.redis, e.channel);
+    openedBubble(e.io, socket, e.redis, e.channel);
+    leaveGame(e.io, socket, e.redis, e.channel);
     await socket.handlers.sendOpenedBubble({token, gameUUID: 'game', bubbleId: 4});
     await socket.handlers.leaveGame({token, gameUUID: 'game'});
 
@@ -303,8 +302,8 @@ test('the game ends when every human player has left', async () => {
     const e = environment(); await e.game();
     const token1 = await e.user(1); const token2 = await e.user(2);
     const first = e.socket('ws1'); const second = e.socket('ws2');
-    leaveGame(e.io, first, e.consul, e.redis, e.channel);
-    leaveGame(e.io, second, e.consul, e.redis, e.channel);
+    leaveGame(e.io, first, e.redis, e.channel);
+    leaveGame(e.io, second, e.redis, e.channel);
     await second.handlers.leaveGame({token: token2, gameUUID: 'game'});
     assert.equal(await e.redis.hGet('Game:game', 'GameOver'), null);
     // A player who left cannot leave (or act) again.
@@ -324,8 +323,8 @@ test('a completed game is saved as a replay with every move and kept briefly in 
     const found = Array.from({length: 98}, (_, i) => ({bubbleId: i, bubbleImg: Math.floor(i / 2) + 1}));
     await e.redis.hSet('Game:game', 'Action:0', JSON.stringify({openBubbles: found, requestedBubbles: {}}));
     const socket = e.socket('ws1');
-    openedBubble(e.io, socket, e.consul, e.redis, e.channel);
-    chatMessage(e.io, socket, e.consul, e.redis);
+    openedBubble(e.io, socket, e.redis, e.channel);
+    chatMessage(e.io, socket, e.redis);
     await socket.handlers.chatMessage({gameUUID: 'game', token, message: 'last one'});
     await socket.handlers.sendOpenedBubble({token, gameUUID: 'game', bubbleId: 98});
     await socket.handlers.sendOpenedBubble({token, gameUUID: 'game', bubbleId: 99});
@@ -360,9 +359,9 @@ test('"debug end" plays every turn automatically to a real end and saves the rep
     await e.redis.hSet('Game:game', 'Action:0', JSON.stringify({openBubbles: found, requestedBubbles: {}}));
     await e.redis.hSet('Game:game', 'PlayersSockets', JSON.stringify(['ws1']));
     const socket = e.socket('ws1'); const spectator = e.socket('ws3');
-    chatMessage(e.io, socket, e.consul, e.redis, e.channel);
-    chatMessage(e.io, spectator, e.consul, e.redis, e.channel);
-    openedBubble(e.io, socket, e.consul, e.redis, e.channel);
+    chatMessage(e.io, socket, e.redis, e.channel);
+    chatMessage(e.io, spectator, e.redis, e.channel);
+    openedBubble(e.io, socket, e.redis, e.channel);
 
     await spectator.handlers.chatMessage({gameUUID: 'game', token: spectatorToken, message: 'debug end'});
     assert.equal(await e.redis.hGet('Game:game', 'Debug'), null);
@@ -416,7 +415,7 @@ test('handshake auth keeps a valid token on the socket, refuses a bad one and le
 test('moves use the handshake token, are acknowledged with the game version and stale ones are refused', async () => {
     const e = environment(); await e.game(); const token = await e.user(1);
     const socket = e.socket('ws1'); socket.data = {token};
-    openedBubble(e.io, socket, e.consul, e.redis, e.channel);
+    openedBubble(e.io, socket, e.redis, e.channel);
     const move = data => new Promise(resolve => socket.handlers.sendOpenedBubble({gameUUID: 'game', ...data}, resolve));
 
     // No token in the message: the handshake one is used.
@@ -433,7 +432,7 @@ test('moves use the handshake token, are acknowledged with the game version and 
 
     // Spectators are told why their move was not applied.
     const guest = e.socket('guest'); guest.data = {token: await e.user(3)};
-    openedBubble(e.io, guest, e.consul, e.redis, e.channel);
+    openedBubble(e.io, guest, e.redis, e.channel);
     const refused = await new Promise(resolve => guest.handlers.sendOpenedBubble({gameUUID: 'game', bubbleId: 2, actionId: 2}, resolve));
     assert.deepEqual(refused, {ok: false, reason: 'notAPlayer', actionId: 2});
 });
@@ -442,14 +441,14 @@ test('joining again after a reconnect moves the player to the new socket and res
     const e = environment(); await e.game(); const token = await e.user(1); await e.user(2);
     const join = socket => new Promise(resolve => socket.handlers.join({gameUUID: 'game'}, resolve));
     const first = e.socket('ws1'); first.data = {token};
-    joinServer(e.io, first, e.consul, e.redis, e.channel);
+    joinServer(e.io, first, e.redis, e.channel);
     disconnectServer(e.io, first, e.redis);
     assert.deepEqual(await join(first), {ok: true, actionId: 0, player: true});
     await first.handlers.disconnect();
     assert.deepEqual(JSON.parse(await e.redis.hGet('Game:game', 'PlayersSockets')), []);
 
     const second = e.socket('ws1-reconnected'); second.data = {token};
-    joinServer(e.io, second, e.consul, e.redis, e.channel);
+    joinServer(e.io, second, e.redis, e.channel);
     assert.deepEqual(await join(second), {ok: true, actionId: 0, player: true});
     assert.deepEqual(JSON.parse(await e.redis.hGet('Game:game', 'PlayersSockets')), ['ws1-reconnected']);
     const lobby = JSON.parse(await e.redis.hGet('Game:game', 'LobbyData'));
@@ -467,8 +466,8 @@ test('moves are broadcast as changes; a joining client gets the whole board with
     const found = [{bubbleId: 10, bubbleImg: 6, openedBy: {type: 'Player', id: 2}}, {bubbleId: 11, bubbleImg: 6, openedBy: {type: 'Player', id: 2}}];
     await e.redis.hSet('Game:game', 'Action:0', JSON.stringify({openBubbles: found, requestedBubbles: {}}));
     const socket = e.socket('ws1'); socket.data = {token};
-    openedBubble(e.io, socket, e.consul, e.redis, e.channel);
-    joinServer(e.io, socket, e.consul, e.redis, e.channel);
+    openedBubble(e.io, socket, e.redis, e.channel);
+    joinServer(e.io, socket, e.redis, e.channel);
     const actions = () => e.events.filter(event => event.name === 'gameAction').map(event => event.value);
 
     await socket.handlers.sendOpenedBubble({gameUUID: 'game', bubbleId: 0, actionId: 0});

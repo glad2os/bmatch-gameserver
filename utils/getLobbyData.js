@@ -1,12 +1,12 @@
-const {getPostgresConfig, JWTToken} = require("../config/config");
+const {JWTToken} = require("../config/config");
 const {getCachedUserProfile} = require("./userProfileCache");
 const {verify} = require("jsonwebtoken");
 
-async function extractAndVerifyJWT(jwt, consul, redisClient) {
+async function extractAndVerifyJWT(jwt, redisClient) {
     const verifyPlayer = verify(jwt, JWTToken);
     const userId = verifyPlayer.sub;
 
-    return getCachedUserProfile(redisClient, consul, userId);
+    return getCachedUserProfile(redisClient, userId);
 }
 
 function checkLobbyProperties(players) {

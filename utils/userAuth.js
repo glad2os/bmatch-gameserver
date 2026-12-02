@@ -9,19 +9,19 @@ const {
 } = require("./getGameData");
 const {extractAndVerifyJWT} = require("./getLobbyData");
 const {setStatusById} = require("./getPostgresqlUserData");
-const {getPostgresConfig} = require("../config/config");
+const {postgresConfig} = require("../config/config");
 
-async function handleUserAuthentication(io, data, socket, redisClient, consul) {
+async function handleUserAuthentication(io, data, socket, redisClient) {
     const currentUser = await getUserJWTCache(redisClient, data.token);
 
     // all users ws
     await linkUserWithWebSocket(redisClient, data.gameUUID, socket.id);
 
     if (!currentUser) {
-        return await authenticateNewUser(io, data, socket, redisClient, consul);
+        return await authenticateNewUser(io, data, socket, redisClient);
     }
 
-    const userFromJWT = await extractAndVerifyJWT(data.token, consul, redisClient);
+    const userFromJWT = await extractAndVerifyJWT(data.token, redisClient);
     const lobbyData = await getLobbyData(redisClient, data.gameUUID);
     const isGamePlayer = isActivePlayer(lobbyData, userFromJWT.id);
 
@@ -37,9 +37,9 @@ async function handleUserAuthentication(io, data, socket, redisClient, consul) {
     return {UUID: data.gameUUID, Socket: socket.id, UserId: userFromJWT.id};
 }
 
-async function authenticateNewUser(io, data, socket, redisClient, consul) {
+async function authenticateNewUser(io, data, socket, redisClient) {
     let lobbyData = await getLobbyData(redisClient, data.gameUUID);
-    const userFromJWT = await extractAndVerifyJWT(data.token, consul, redisClient);
+    const userFromJWT = await extractAndVerifyJWT(data.token, redisClient);
 
     if (!isActivePlayer(lobbyData, userFromJWT.id)) {
         //only guests ws
@@ -57,8 +57,7 @@ async function authenticateNewUser(io, data, socket, redisClient, consul) {
 
     await updateUsersWSAtLobbyData(redisClient, lobbyData, userFromJWT, socket.id, data.gameUUID);
 
-    const cfg = await getPostgresConfig(consul);
-    await setStatusById(userFromJWT.id, "IN_GAME",cfg)
+    await setStatusById(userFromJWT.id, "IN_GAME", postgresConfig)
 
     return {UUID: data.gameUUID, Socket: socket.id, UserId: userFromJWT.id};
 }

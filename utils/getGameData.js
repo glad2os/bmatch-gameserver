@@ -1,6 +1,4 @@
-const {getPostgresConfig} = require("../config/config");
 const {fetchUserById} = require("./getPostgresqlUserData");
-const consul = require("consul");
 const {setNextPlayerId} = require("../gameLogic/queue");
 const {findProgress} = require("../gameLogic/botChance");
 const {recordEvent, playerRef} = require("./gameEvents");
@@ -9,7 +7,7 @@ const util = require("util");
 const {getCachedUserProfile} = require("./userProfileCache");
 const getUserFromRedisByUserId = getCachedUserProfile;
 
-async function getGamePlayers(redisClient, consul, gameUUID) {
+async function getGamePlayers(redisClient, gameUUID) {
     let gameData = await getLobbyData(redisClient, gameUUID)
     let gamePlayers = [];
 
@@ -27,7 +25,7 @@ async function getGamePlayers(redisClient, consul, gameUUID) {
             gamePlayers.push({...bot, findProgress: findProgress(bot.lastSuccessfulAttempt)});
             continue;
         }
-        let userFromRedisByUserId = await getUserFromRedisByUserId(redisClient, consul, id);
+        let userFromRedisByUserId = await getUserFromRedisByUserId(redisClient, id);
 
         const {
             id: userId, username, mmr,
@@ -171,8 +169,8 @@ async function setBotLastSuccessfulAttempt(redisClient, gameUUID, botId, newValu
     await redisClient.hSet(`Game:${gameUUID}`, 'LobbyData', JSON.stringify(lobbyData));
 }
 
-async function setNextPlayer(redisClient, consul, gameUUID, currentUser) {
-    let currentGamePlayers = await getGamePlayers(redisClient, consul, gameUUID);
+async function setNextPlayer(redisClient, gameUUID, currentUser) {
+    let currentGamePlayers = await getGamePlayers(redisClient, gameUUID);
 
     let currentIndex;
     if (currentUser.type === "Bot") {

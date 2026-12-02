@@ -77,7 +77,7 @@ const DEBUG_STEP_MS = 40;
 // LobbyData.autoplayAttempts.
 // runLocked wraps each state read/write in the game lock; the sleeps between bot clicks
 // run outside it so chat, joins and reconnects are not blocked for the whole bot turn.
-async function performBotActions(io, redisClient, consul, data, rabbitMQChannel, runLocked = action => action()) {
+async function performBotActions(io, redisClient, data, rabbitMQChannel, runLocked = action => action()) {
     const gameKey = `Game:${data.gameUUID}`;
     let debug = await isDebugGame(redisClient, data.gameUUID);
     const pause = (min, max) => debug ? randomSleep(DEBUG_STEP_MS, DEBUG_STEP_MS) : randomSleep(min, max);
@@ -164,7 +164,7 @@ async function performBotActions(io, redisClient, consul, data, rabbitMQChannel,
 
             if (isPair) return botAction.openBubbles.length < 100;
 
-            const nextPlayer = await setNextPlayer(redisClient, consul, data.gameUUID,
+            const nextPlayer = await setNextPlayer(redisClient, data.gameUUID,
                 mover.type === "Bot" ? mover : {UserId: mover.id});
             io.to(data.gameUUID).emit('currentPlayer', nextPlayer);
             return nextPlayer.type === "Bot" || await isDebugGame(redisClient, data.gameUUID);
