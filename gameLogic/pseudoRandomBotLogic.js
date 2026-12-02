@@ -6,17 +6,17 @@ const {
     getAction,
     getGameArea,
     emitOpenBubbles,
+    emitGameAction,
     setActionPointer,
     emitCloseBubbles,
     setAction,
     setNextPlayer,
     getLobbyData,
-    getGamePlayers,
     isDebugGame,
     getAutoplayCounter,
     setAutoplayCounter
 } = require("../utils/getGameData");
-const {findProbability} = require("./botChance");
+const {findProbability, findProgress} = require("./botChance");
 const {recordEvent, playerRef} = require("../utils/gameEvents");
 
 function pseudoRandomChoice(lastSuccessfulAttempt) {
@@ -77,7 +77,7 @@ const DEBUG_STEP_MS = 40;
 // LobbyData.autoplayAttempts.
 // runLocked wraps each state read/write in the game lock; the sleeps between bot clicks
 // run outside it so chat, joins and reconnects are not blocked for the whole bot turn.
-async function performBotActions(io, redisClient, consul, data, rabbitMQChannel, runLocked = action => action()) {
+async function performBotActions(io, redisClient, data, rabbitMQChannel, runLocked = action => action()) {
     const gameKey = `Game:${data.gameUUID}`;
     let debug = await isDebugGame(redisClient, data.gameUUID);
     const pause = (min, max) => debug ? randomSleep(DEBUG_STEP_MS, DEBUG_STEP_MS) : randomSleep(min, max);
@@ -139,7 +139,11 @@ async function performBotActions(io, redisClient, consul, data, rabbitMQChannel,
 
             await setAutoplayCounter(redisClient, data.gameUUID, mover, move.attempt);
             // Clients show each bot's progress towards a guaranteed find; it changes after every bot move.
-            io.to(data.gameUUID).emit('playerList', await getGamePlayers(redisClient, consul, data.gameUUID));
+            // Only that value is sent, the player list itself does not change (it comes on join and
+            // when a seat changes). Humans played automatically in debug mode show no progress.
+            if (mover.type === "Bot") {
+                io.to(data.gameUUID).emit('botProgress', {id: mover.id, findProgress: findProgress(move.attempt)});
+            }
 
             const pointer = await getActionPointer(redisClient, data.gameUUID);
             const lastAction = await getAction(redisClient, data.gameUUID, pointer);
@@ -156,11 +160,11 @@ async function performBotActions(io, redisClient, consul, data, rabbitMQChannel,
 
             await setAction(redisClient, data.gameUUID, pointer + 1, botAction);
             await setActionPointer(redisClient, data.gameUUID, pointer + 1);
-            io.to(data.gameUUID).emit('gameAction', botAction);
+            emitGameAction(io, data.gameUUID, botAction, lastAction ? lastAction.openBubbles.length : 0);
 
             if (isPair) return botAction.openBubbles.length < 100;
 
-            const nextPlayer = await setNextPlayer(redisClient, consul, data.gameUUID,
+            const nextPlayer = await setNextPlayer(redisClient, data.gameUUID,
                 mover.type === "Bot" ? mover : {UserId: mover.id});
             io.to(data.gameUUID).emit('currentPlayer', nextPlayer);
             return nextPlayer.type === "Bot" || await isDebugGame(redisClient, data.gameUUID);

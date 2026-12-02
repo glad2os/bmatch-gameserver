@@ -1,5 +1,5 @@
 const {withGameLock} = require("../utils/gameLock");
-const {getPostgresConfig} = require("../config/config");
+const {postgresConfig} = require("../config/config");
 const {setStatusById, getStatusById} = require("../utils/getPostgresqlUserData");
 const {randomUUID} = require('node:crypto');
 const {generateArea} = require('../gameLogic/areaGenerator')
@@ -14,9 +14,10 @@ const {
     getLobbyFromWsSocket,
     getLobbyUUID
 } = require("../utils/getLobbyData");
+const {tokenOf} = require("../utils/socketAuth");
 
 
-function join(io, socket, consul, redisClient) {
+function join(io, socket, redisClient) {
     socket.on('join', async (data = {}) => {
         let lobbyId = data.lobbyID;
 
@@ -26,11 +27,10 @@ function join(io, socket, consul, redisClient) {
 
         try {
             await withGameLock(`lobby:${lobbyId}`, async () => {
-                let cfg = await getPostgresConfig(consul);
                 let lobbyData = await fetchLobbyDataAndPlayers(redisClient, lobbyId);
 
                 if (data.type === "Bot") {
-                    const admin = await extractAndVerifyJWT(data.token, consul, redisClient);
+                    const admin = await extractAndVerifyJWT(tokenOf(socket, data), redisClient);
                     if (!lobbyData.players.some(player => player.id === admin.id && player.type === "Admin")) {
                         throw new Error("Only the lobby admin can add bots");
                     }
@@ -53,7 +53,7 @@ function join(io, socket, consul, redisClient) {
                     throw new Error("Lobby is full");
                 }
 
-                let currentUser = await extractAndVerifyJWT(data.token, consul, redisClient);
+                let currentUser = await extractAndVerifyJWT(tokenOf(socket, data), redisClient);
 
                 if (!currentUser.id) {
                     throw new Error("Not able to parse user-id");
@@ -70,7 +70,7 @@ function join(io, socket, consul, redisClient) {
                     }
                     await redisClient.hDel(`Lobby:${lobbyId}`, 'UUID');
                 }
-                let currentStatus = await getStatusById(currentUser.id, cfg);
+                let currentStatus = await getStatusById(currentUser.id, postgresConfig);
 
                 if (currentStatus === "IN_GAME") {
                     const uuid = await redisClient.get(`UserGame:${currentUser.id}`);
@@ -80,7 +80,7 @@ function join(io, socket, consul, redisClient) {
                         io.to(socket.id).emit('activeGame', {uuid});
                         return;
                     }
-                    await setStatusById(currentUser.id, "REGISTERED", cfg);
+                    await setStatusById(currentUser.id, "REGISTERED", postgresConfig);
                 }
 
                 const existingPlayerIndex = lobbyData.players.findIndex(player => player.id === currentUser.id);
@@ -143,10 +143,10 @@ function disconnectLobby(io, socket, redisClient) {
     });
 }
 
-function generateGame(io, socket, redisClient, consul) {
+function generateGame(io, socket, redisClient) {
     socket.on('generateGame', async (data = {}) => {
         try {
-            let currentUser = await extractAndVerifyJWT(data.token, consul, redisClient);
+            let currentUser = await extractAndVerifyJWT(tokenOf(socket, data), redisClient);
             let lobbyId = await getLobbyFromWsSocket(socket.id, redisClient);
 
             if (lobbyId == null) {
@@ -204,11 +204,10 @@ function generateGame(io, socket, redisClient, consul) {
 
                 await redisClient.expire(`Game:${uuid}`, 6 * 60 * 60);
 
-                const cfg = await getPostgresConfig(consul);
 
                 for (const it of lobbyProperties.realPlayersOrAdminIds) {
                     await redisClient.set(`UserGame:${it}`, uuid, {EX: 6 * 60 * 60});
-                    await setStatusById(it, "IN_GAME", cfg);
+                    await setStatusById(it, "IN_GAME", postgresConfig);
                 }
                 io.to(lobbyId).emit("gameUUID", {uuid});
             });

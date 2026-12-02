@@ -2,13 +2,13 @@ const {
     getLobbyData, getGamePlayers, getCurrentGamePlayer, setCurrentGamePlayer,
     getReadyPlayers, getActionPointer, getGameArea, getUserFromRedisByUserId,
     setAction, setActionPointer, getAction, setPaused, getPaused, setNextPlayer,
-    emitOpenBubbles, emitCloseBubbles, getGameWebSocketsFromRedis,
+    emitOpenBubbles, emitCloseBubbles, emitGameAction, getGameWebSocketsFromRedis,
     getGameUUIDByGameWS, setTimer, getUserPaused, setUserPaused,
     getRemainingTime, cancelTimer, linkUserWithWebSocket, addGameWebSocketsGuestsToRedis, isActivePlayer,
     isDebugGame
 } = require('../utils/getGameData');
 const {setStatusById} = require('../utils/getPostgresqlUserData');
-const {getPostgresConfig} = require('../config/config');
+const {postgresConfig} = require('../config/config');
 const {emitSystemMessage, extractAndVerifyJWT} = require('../utils/getLobbyData');
 const {performBotActions} = require('../gameLogic/pseudoRandomBotLogic');
 const {handleUserAuthentication} = require('../utils/userAuth');
@@ -17,6 +17,7 @@ const {validateMove} = require('../gameLogic/validateMove');
 const {withGameLock} = require('../utils/gameLock');
 const {recordEvent, playerRef} = require('../utils/gameEvents');
 const {idleGameTimeoutMs} = require('../config/config');
+const {tokenOf, reply} = require('../utils/socketAuth');
 
 async function setupRabbitMQ(channel) {
     await channel.assertExchange('game_timer_delayed', 'x-delayed-message', {
@@ -30,10 +31,10 @@ async function isActive(redisClient, uuid) {
     return await redisClient.exists(`Game:${uuid}`) && !await redisClient.hGet(`Game:${uuid}`, 'GameOver');
 }
 
-async function finishIfComplete(io, redisClient, channel, consul, uuid) {
+async function finishIfComplete(io, redisClient, channel, uuid) {
     const action = await getAction(redisClient, uuid, await getActionPointer(redisClient, uuid));
     if (action && action.openBubbles.length === 100) {
-        await endGame(io, redisClient, channel, consul, uuid, 'completed');
+        await endGame(io, redisClient, channel, uuid, 'completed');
         return true;
     }
     return !await isActive(redisClient, uuid);
@@ -43,8 +44,8 @@ const botRunningKey = uuid => `Game:${uuid}:BotRunning`;
 
 // Called only while holding the game lock. Bot turns are started in the background and take the
 // lock only for their own state changes; the lease also covers recovery after a restart.
-async function continueTurn(io, redisClient, channel, consul, uuid) {
-    if (await finishIfComplete(io, redisClient, channel, consul, uuid)) return;
+async function continueTurn(io, redisClient, channel, uuid) {
+    if (await finishIfComplete(io, redisClient, channel, uuid)) return;
     const player = await getCurrentGamePlayer(redisClient, uuid);
     // Bots always play automatically; in debug mode human players do too.
     if (player && (player.type === 'Bot' || await isDebugGame(redisClient, uuid))) {
@@ -55,14 +56,14 @@ async function continueTurn(io, redisClient, channel, consul, uuid) {
                 const current = await getCurrentGamePlayer(redisClient, uuid);
                 if (await isActive(redisClient, uuid) && current &&
                     (current.type === 'Bot' || await isDebugGame(redisClient, uuid))) {
-                    await continueTurn(io, redisClient, channel, consul, uuid);
+                    await continueTurn(io, redisClient, channel, uuid);
                 }
             }).catch(console.error), Math.max(1, ttl + 1) * 1000).unref();
             return;
         }
         await cancelTimer(redisClient, channel, uuid);
         await setPaused(redisClient, uuid, 'true');
-        runBotTurns(io, redisClient, channel, consul, uuid);
+        runBotTurns(io, redisClient, channel, uuid);
         return;
     }
     if (player) {
@@ -73,10 +74,10 @@ async function continueTurn(io, redisClient, channel, consul, uuid) {
 }
 
 // Runs outside the game lock; hands the turn back to a human (or ends the game) when bots finish.
-async function runBotTurns(io, redisClient, channel, consul, uuid) {
+async function runBotTurns(io, redisClient, channel, uuid) {
     let failed = false;
     try {
-        await performBotActions(io, redisClient, consul, {gameUUID: uuid}, channel, action => withGameLock(uuid, action));
+        await performBotActions(io, redisClient, {gameUUID: uuid}, channel, action => withGameLock(uuid, action));
     } catch (error) {
         failed = true;
         console.error('Bot turn failed:', error);
@@ -86,11 +87,11 @@ async function runBotTurns(io, redisClient, channel, consul, uuid) {
         if (!await isActive(redisClient, uuid)) return;
         // After a failure, leave the game paused on the bot; the next join retries the turn.
         if (failed) return;
-        await continueTurn(io, redisClient, channel, consul, uuid);
+        await continueTurn(io, redisClient, channel, uuid);
     }).catch(error => console.error('Failed to finish bot turn:', error));
 }
 
-async function listenForExpiredMessages(io, redisClient, channel, consul) {
+async function listenForExpiredMessages(io, redisClient, channel) {
     await channel.consume('game_timer_fired', async message => {
         if (!message) return;
         channel.ack(message);
@@ -110,7 +111,7 @@ async function listenForExpiredMessages(io, redisClient, channel, consul) {
                 if (!lastMoveAt) {
                     await redisClient.hSet(`Game:${uuid}`, 'LastMoveAt', String(Date.now()));
                 } else if (Date.now() - lastMoveAt >= idleGameTimeoutMs) {
-                    await endGame(io, redisClient, channel, consul, uuid, 'abandoned');
+                    await endGame(io, redisClient, channel, uuid, 'abandoned');
                     return;
                 }
                 await setPaused(redisClient, uuid, 'true');
@@ -120,10 +121,10 @@ async function listenForExpiredMessages(io, redisClient, channel, consul) {
                     action.requestedBubbles = {};
                     await setAction(redisClient, uuid, pointer + 1, action);
                     await setActionPointer(redisClient, uuid, pointer + 1);
-                    const next = await setNextPlayer(redisClient, consul, uuid, {UserId: current.id});
-                    io.to(uuid).emit('gameAction', action);
+                    const next = await setNextPlayer(redisClient, uuid, {UserId: current.id});
+                    emitGameAction(io, uuid, action, action.openBubbles.length);
                     io.to(uuid).emit('currentPlayer', next);
-                    await continueTurn(io, redisClient, channel, consul, uuid);
+                    await continueTurn(io, redisClient, channel, uuid);
                 } finally {
                     // A started bot turn keeps the game paused until it hands the turn back.
                     if (await isActive(redisClient, uuid) && !await redisClient.exists(botRunningKey(uuid))) {
@@ -137,24 +138,29 @@ async function listenForExpiredMessages(io, redisClient, channel, consul) {
     });
 }
 
-function joinServer(io, socket, consul, redisClient, channel) {
-    socket.on('join', async (data = {}) => {
-        if (!data.gameUUID) return;
+// Clients send join on every (re)connect: a new connection has a new socket id that is in no room
+// yet, and the answer is the full current state, so whatever was missed while offline is replaced.
+// The ack gives the game version (actionId) the client then sends with its moves.
+function joinServer(io, socket, redisClient, channel) {
+    socket.on('join', async (data = {}, ack) => {
+        if (!data.gameUUID) return reply(ack, {ok: false, error: 'gameUUID is required'});
         const uuid = data.gameUUID;
+        const token = tokenOf(socket, data);
         try {
-            await withGameLock(uuid, async () => {
+            const result = await withGameLock(uuid, async () => {
                 if (!await redisClient.exists(`Game:${uuid}`)) throw new Error('Game not found');
                 await socket.join(uuid);
                 await linkUserWithWebSocket(redisClient, uuid, socket.id);
-                const players = await getGamePlayers(redisClient, consul, uuid);
+                const players = await getGamePlayers(redisClient, uuid);
                 io.to(uuid).emit('playerList', players);
-                const action = await getAction(redisClient, uuid, await getActionPointer(redisClient, uuid));
-                if (action) io.to(socket.id).emit('gameAction', action);
+                const pointer = await getActionPointer(redisClient, uuid);
+                const action = await getAction(redisClient, uuid, pointer);
+                if (action) io.to(socket.id).emit('gameAction', {...action, actionId: pointer});
                 if (!await isActive(redisClient, uuid)) {
                     io.to(socket.id).emit('gameOver');
-                    return;
+                    return {ok: true, actionId: pointer, gameOver: true};
                 }
-                const auth = data.token && await handleUserAuthentication(io, data, socket, redisClient, consul);
+                const auth = token && await handleUserAuthentication(io, {...data, token}, socket, redisClient);
                 if (!auth) await addGameWebSocketsGuestsToRedis(redisClient, uuid, socket.id);
                 let current = await getCurrentGamePlayer(redisClient, uuid);
                 const lobby = await getLobbyData(redisClient, uuid);
@@ -165,10 +171,10 @@ function joinServer(io, socket, consul, redisClient, channel) {
                         await setCurrentGamePlayer(redisClient, uuid, current);
                         await recordEvent(redisClient, uuid, {type: 'start', players: players.map(playerRef)});
                         await recordEvent(redisClient, uuid, {type: 'turn', player: playerRef(current)});
-                        await continueTurn(io, redisClient, channel, consul, uuid);
+                        await continueTurn(io, redisClient, channel, uuid);
                     } else if ((current.type === 'Bot' || await isDebugGame(redisClient, uuid)) &&
                         !(await getUserPaused(redisClient, uuid)).paused) {
-                        await continueTurn(io, redisClient, channel, consul, uuid);
+                        await continueTurn(io, redisClient, channel, uuid);
                         current = await getCurrentGamePlayer(redisClient, uuid);
                     }
                 }
@@ -176,9 +182,12 @@ function joinServer(io, socket, consul, redisClient, channel) {
                 io.to(socket.id).emit('timeRequested', await getRemainingTime(redisClient, uuid));
                 io.to(socket.id).emit('isPaused', await getUserPaused(redisClient, uuid));
                 if (await isDebugGame(redisClient, uuid)) io.to(socket.id).emit('debugMode', true);
+                return {ok: true, actionId: await getActionPointer(redisClient, uuid), player: Boolean(auth)};
             });
+            reply(ack, result);
         } catch (error) {
             emitSystemMessage(io, socket, error.message);
+            reply(ack, {ok: false, error: error.message});
         }
     });
 }
@@ -202,22 +211,31 @@ function disconnectServer(io, socket, redisClient) {
     });
 }
 
-function openedBubble(io, socket, consul, redisClient, channel) {
-    socket.on('sendOpenedBubble', async (data = {}) => {
+// A move is answered through the ack: {ok: true, actionId} once applied, or {ok: false, reason,
+// actionId} with the current game version. A client sends the actionId it last saw; a move made for
+// another version (a click sent late, after a reconnect or a retry) is refused as 'stale' instead of
+// being applied to a board the player has not seen. Clients that send no actionId skip that check.
+function openedBubble(io, socket, redisClient, channel) {
+    socket.on('sendOpenedBubble', async (data = {}, ack) => {
         const uuid = data.gameUUID;
-        if (!uuid || !data.token || data.bubbleId === undefined || data.bubbleId === null) return;
+        const token = tokenOf(socket, data);
+        if (!uuid || !token || data.bubbleId === undefined || data.bubbleId === null) {
+            return reply(ack, {ok: false, reason: 'badRequest'});
+        }
         try {
-            await withGameLock(uuid, async () => {
-                if (!await isActive(redisClient, uuid) || await getPaused(redisClient, uuid) ||
-                    (await getUserPaused(redisClient, uuid)).paused || await isDebugGame(redisClient, uuid)) return;
-                const auth = await handleUserAuthentication(io, data, socket, redisClient, consul);
-                if (!auth) return;
-                const current = await getCurrentGamePlayer(redisClient, uuid);
-                if (!current || current.type === 'Bot' || Number(auth.UserId) !== current.id) return;
-                const points = current.actionPoints ?? 2;
+            const result = await withGameLock(uuid, async () => {
                 const pointer = await getActionPointer(redisClient, uuid);
+                const refuse = reason => ({ok: false, reason, actionId: pointer});
+                if (!await isActive(redisClient, uuid) || await getPaused(redisClient, uuid) ||
+                    (await getUserPaused(redisClient, uuid)).paused || await isDebugGame(redisClient, uuid)) return refuse('notPlayable');
+                if (data.actionId !== undefined && data.actionId !== null && Number(data.actionId) !== pointer) return refuse('stale');
+                const auth = await handleUserAuthentication(io, {...data, token}, socket, redisClient);
+                if (!auth) return refuse('notAPlayer');
+                const current = await getCurrentGamePlayer(redisClient, uuid);
+                if (!current || current.type === 'Bot' || Number(auth.UserId) !== current.id) return refuse('notYourTurn');
+                const points = current.actionPoints ?? 2;
                 const lastAction = await getAction(redisClient, uuid, pointer);
-                if (!validateMove(data.bubbleId, lastAction, points)) return;
+                if (!validateMove(data.bubbleId, lastAction, points)) return refuse('invalidMove');
                 const bubbleId = Number(data.bubbleId);
                 const area = await getGameArea(redisClient, uuid);
                 // openedBy is kept with matched pairs so clients can colour them after a reconnect.
@@ -250,7 +268,7 @@ function openedBubble(io, socket, consul, redisClient, channel) {
                 if (miss) {
                     await setPaused(redisClient, uuid, 'true');
                     await cancelTimer(redisClient, channel, uuid);
-                    const next = await setNextPlayer(redisClient, consul, uuid, auth);
+                    const next = await setNextPlayer(redisClient, uuid, auth);
                     io.to(uuid).emit('currentPlayer', next);
                     io.to(uuid).emit('timeRequested', 0);
                     // Closing a missed pair is also a state mutation and must use the same lock.
@@ -259,15 +277,18 @@ function openedBubble(io, socket, consul, redisClient, channel) {
                         await emitCloseBubbles(io, uuid, Number(lastAction.requestedBubbles.bubbleId), bubbleId);
                         await setPaused(redisClient, uuid, 'false');
                         if (!(await getUserPaused(redisClient, uuid)).paused) {
-                            await continueTurn(io, redisClient, channel, consul, uuid);
+                            await continueTurn(io, redisClient, channel, uuid);
                         }
                     }).catch(error => console.error('Failed to close missed bubbles:', error)), 2000).unref();
                 }
-                io.to(uuid).emit('gameAction', action);
-                await finishIfComplete(io, redisClient, channel, consul, uuid);
+                emitGameAction(io, uuid, action, lastAction.openBubbles.length);
+                await finishIfComplete(io, redisClient, channel, uuid);
+                return {ok: true, actionId: pointer + 1};
             });
+            reply(ack, result);
         } catch (error) {
             emitSystemMessage(io, socket, error.message);
+            reply(ack, {ok: false, reason: 'error', error: error.message});
         }
     });
 }
@@ -276,7 +297,7 @@ function openedBubble(io, socket, consul, redisClient, channel) {
 // logic as fast as possible, so the game reaches a real end quickly; used to collect test replays.
 const DEBUG_COMMAND = /^\s*debug\s+end\s*$/i;
 
-async function enableDebugMode(io, redisClient, channel, consul, uuid, user) {
+async function enableDebugMode(io, redisClient, channel, uuid, user) {
     await withGameLock(uuid, async () => {
         if (!await isActive(redisClient, uuid)) return;
         if (!await redisClient.hSetNX(`Game:${uuid}`, 'Debug', '1')) return;
@@ -289,7 +310,7 @@ async function enableDebugMode(io, redisClient, channel, consul, uuid, user) {
             message: `${user.username} turned on debug mode: every turn is played automatically until the end`,
             username: 'System'
         });
-        await continueTurn(io, redisClient, channel, consul, uuid);
+        await continueTurn(io, redisClient, channel, uuid);
     });
 }
 
@@ -303,53 +324,59 @@ async function closeUnfinishedPick(io, redisClient, uuid) {
     action.requestedBubbles = {};
     await setAction(redisClient, uuid, pointer + 1, action);
     await setActionPointer(redisClient, uuid, pointer + 1);
-    io.to(uuid).emit('gameAction', action);
+    emitGameAction(io, uuid, action, action.openBubbles.length);
 }
 
-function chatMessage(io, socket, consul, redisClient, channel) {
-    socket.on('chatMessage', async (data = {}) => {
-        if (!data.gameUUID || typeof data.message !== 'string' || data.message.length < 1 || data.message.length > 64) return;
+function chatMessage(io, socket, redisClient, channel) {
+    socket.on('chatMessage', async (data = {}, ack) => {
+        if (!data.gameUUID || typeof data.message !== 'string' || data.message.length < 1 || data.message.length > 64) {
+            return reply(ack, {ok: false, reason: 'badRequest'});
+        }
         try {
             // Read-only, so it does not take the game lock and is not delayed by bot turns.
-            if (!await isActive(redisClient, data.gameUUID)) return;
-            const user = await extractAndVerifyJWT(data.token, consul, redisClient);
+            if (!await isActive(redisClient, data.gameUUID)) return reply(ack, {ok: false, reason: 'notPlayable'});
+            const user = await extractAndVerifyJWT(tokenOf(socket, data), redisClient);
             const lobby = await getLobbyData(redisClient, data.gameUUID);
             if (!isActivePlayer(lobby, user.id)) {
                 io.to(socket.id).emit('receiveMessage', {message: 'nobody hears you ;(', username: 'System'});
-                return;
+                return reply(ack, {ok: false, reason: 'notAPlayer'});
             }
             if (DEBUG_COMMAND.test(data.message)) {
-                await enableDebugMode(io, redisClient, channel, consul, data.gameUUID, user);
-                return;
+                await enableDebugMode(io, redisClient, channel, data.gameUUID, user);
+                return reply(ack, {ok: true});
             }
             await recordEvent(redisClient, data.gameUUID, {type: 'chat', player: {type: 'Player', id: user.id}, message: data.message});
             for (const id of await getGameWebSocketsFromRedis(redisClient, data.gameUUID)) {
                 io.to(id).emit('receiveMessage', {message: data.message, username: user.username});
             }
+            reply(ack, {ok: true});
         } catch (error) {
             emitSystemMessage(io, socket, error.message);
+            reply(ack, {ok: false, reason: 'error', error: error.message});
         }
     });
 }
 
+// Latency shown next to the player. The answer is the ack; clients without one get a pong event.
 function ping(socket, io) {
-    socket.on('ping', () => io.to(socket.id).emit('pong'));
+    socket.on('ping', ack => typeof ack === 'function' ? ack() : io.to(socket.id).emit('pong'));
 }
 
-function userPause(io, socket, consul, redisClient, channel) {
-    socket.on('userPause', async (data = {}) => {
-        if (!data.gameUUID || !data.token) return;
+function userPause(io, socket, redisClient, channel) {
+    socket.on('userPause', async (data = {}, ack) => {
+        const token = tokenOf(socket, data);
+        if (!data.gameUUID || !token) return reply(ack, {ok: false, reason: 'badRequest'});
         const uuid = data.gameUUID;
         try {
-            await withGameLock(uuid, async () => {
-                if (!await isActive(redisClient, uuid) || await isDebugGame(redisClient, uuid)) return;
-                const auth = await handleUserAuthentication(io, data, socket, redisClient, consul);
-                if (!auth) return;
+            const result = await withGameLock(uuid, async () => {
+                if (!await isActive(redisClient, uuid) || await isDebugGame(redisClient, uuid)) return {ok: false, reason: 'notPlayable'};
+                const auth = await handleUserAuthentication(io, {...data, token}, socket, redisClient);
+                if (!auth) return {ok: false, reason: 'notAPlayer'};
                 const paused = (await getUserPaused(redisClient, uuid)).paused;
                 const key = `Game:${uuid}`;
                 if (!paused) {
                     // Wait until a turn is playable (initial readiness / pair animation / bot).
-                    if (await getPaused(redisClient, uuid)) return;
+                    if (await getPaused(redisClient, uuid)) return {ok: false, reason: 'notPlayable'};
                     const field = `GameUserPausedAt:${auth.UserId}`;
                     const last = Number(await redisClient.hGet(key, field));
                     if (last && Date.now() - last < 300000) throw new Error('Cannot pause again within 5 minutes');
@@ -364,23 +391,27 @@ function userPause(io, socket, consul, redisClient, channel) {
                 await setUserPaused(redisClient, uuid, paused ? 'false' : 'true');
                 await recordEvent(redisClient, uuid, {type: paused ? 'resume' : 'pause', player: {type: 'Player', id: Number(auth.UserId)}});
                 io.to(uuid).emit('isPaused', await getUserPaused(redisClient, uuid));
+                return {ok: true, paused: !paused};
             });
+            reply(ack, result);
         } catch (error) {
             emitSystemMessage(io, socket, error.message);
+            reply(ack, {ok: false, reason: 'error', error: error.message});
         }
     });
 }
 
 // A player leaves the game early (GG, WP / Tab on the client). They keep their seat in the list but
 // turns skip them; when no human player is left, the game ends.
-function leaveGame(io, socket, consul, redisClient, channel) {
-    socket.on('leaveGame', async (data = {}) => {
+function leaveGame(io, socket, redisClient, channel) {
+    socket.on('leaveGame', async (data = {}, ack) => {
         const uuid = data.gameUUID;
-        if (!uuid || !data.token) return;
+        const token = tokenOf(socket, data);
+        if (!uuid || !token) return reply(ack, {ok: false, reason: 'badRequest'});
         try {
             await withGameLock(uuid, async () => {
                 if (!await isActive(redisClient, uuid)) return;
-                const auth = await handleUserAuthentication(io, data, socket, redisClient, consul);
+                const auth = await handleUserAuthentication(io, {...data, token}, socket, redisClient);
                 if (!auth) return;
                 const userId = Number(auth.UserId);
                 await recordEvent(redisClient, uuid, {type: 'leave', player: {type: 'Player', id: userId}});
@@ -391,15 +422,15 @@ function leaveGame(io, socket, consul, redisClient, channel) {
                 lobby.leftPlayers = [...new Set([...(lobby.leftPlayers || []), userId])];
                 lobby.userWS = (lobby.userWS || []).filter(user => user.id !== userId);
                 await redisClient.hSet(`Game:${uuid}`, 'LobbyData', JSON.stringify(lobby));
-                await setStatusById(userId, 'REGISTERED', await getPostgresConfig(consul));
+                await setStatusById(userId, 'REGISTERED', postgresConfig);
                 if (await redisClient.get(`UserGame:${userId}`) === uuid) await redisClient.del(`UserGame:${userId}`);
 
-                const user = await getUserFromRedisByUserId(redisClient, consul, userId);
+                const user = await getUserFromRedisByUserId(redisClient, userId);
                 io.to(socket.id).emit('leftGame');
 
                 if (lobby.players.every(id => lobby.leftPlayers.includes(id))) {
                     io.to(uuid).emit('receiveMessage', {message: `${user.username} left the game`, username: 'System'});
-                    await endGame(io, redisClient, channel, consul, uuid, 'abandoned');
+                    await endGame(io, redisClient, channel, uuid, 'abandoned');
                     return;
                 }
                 // Other people still play: a bot takes the seat so the game keeps all its players.
@@ -411,7 +442,7 @@ function leaveGame(io, socket, consul, redisClient, channel) {
                 await redisClient.hSet(`Game:${uuid}`, 'LobbyData', JSON.stringify(lobby));
                 await recordEvent(redisClient, uuid, {type: 'replace', player: {type: 'Player', id: userId}, by: {type: 'Bot', id: substitute.id}});
                 io.to(uuid).emit('receiveMessage', {message: `${user.username} left the game, a bot takes the seat`, username: 'System'});
-                const players = await getGamePlayers(redisClient, consul, uuid);
+                const players = await getGamePlayers(redisClient, uuid);
                 io.to(uuid).emit('playerList', players);
                 if (!wasCurrent) return;
 
@@ -422,10 +453,13 @@ function leaveGame(io, socket, consul, redisClient, channel) {
                 await setCurrentGamePlayer(redisClient, uuid, next);
                 await recordEvent(redisClient, uuid, {type: 'turn', player: playerRef(next)});
                 io.to(uuid).emit('currentPlayer', next);
-                await continueTurn(io, redisClient, channel, consul, uuid);
+                await continueTurn(io, redisClient, channel, uuid);
             });
+            // The client also learns it from leftGame; the ack lets it stop waiting either way.
+            reply(ack, {ok: true});
         } catch (error) {
             emitSystemMessage(io, socket, error.message);
+            reply(ack, {ok: false, reason: 'error', error: error.message});
         }
     });
 }
