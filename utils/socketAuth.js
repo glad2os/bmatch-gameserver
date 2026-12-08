@@ -1,11 +1,12 @@
 const {verify} = require('jsonwebtoken');
 const {JWTToken} = require('../config/config');
 
-// Socket.IO middleware: the client sends its JWT once, in the handshake (`io(url, {auth: {token}})`),
-// instead of in every message. Guests connect without a token; a bad or expired token is refused, so
-// the client can tell the user to sign in again (connect_error "unauthorized").
+// The gateway issues the JWT as an HttpOnly cookie, so page scripts cannot read it. Browsers send
+// it on the handshake (`withCredentials`); non-browser clients and older pages can still pass it
+// in handshake auth. Guests connect without a token; a bad or expired one is refused, so the
+// client can tell the user to sign in again (connect_error "unauthorized").
 function socketAuth(socket, next) {
-    const token = socket.handshake.auth?.token;
+    const token = socket.handshake.auth?.token || tokenFromCookieHeader(socket.handshake.headers?.cookie);
     if (!token) return next();
     try {
         verify(token, JWTToken);
@@ -14,6 +15,18 @@ function socketAuth(socket, next) {
     }
     socket.data.token = token;
     next();
+}
+
+function tokenFromCookieHeader(header) {
+    if (!header) return null;
+    for (const pair of header.split(';')) {
+        const separator = pair.indexOf('=');
+        if (separator === -1) continue;
+        if (pair.slice(0, separator).trim() !== 'token') continue;
+        const value = pair.slice(separator + 1).trim();
+        return value ? decodeURIComponent(value) : null;
+    }
+    return null;
 }
 
 // The token of the user behind a socket. Clients from before handshake auth still send it in each
@@ -27,4 +40,4 @@ function reply(ack, result) {
     if (typeof ack === 'function') ack(result);
 }
 
-module.exports = {socketAuth, tokenOf, reply};
+module.exports = {socketAuth, tokenFromCookieHeader, tokenOf, reply};

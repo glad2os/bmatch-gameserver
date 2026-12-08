@@ -20,6 +20,7 @@ async function startGameServer(app, options, redisClient, rabbitMQChannel) {
         path: "/socket.io",
         cors: {
             origin: corsOrigins,
+            credentials: true,
             methods: ["GET", "POST"]
         }
     });

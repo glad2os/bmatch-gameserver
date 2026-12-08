@@ -16,6 +16,7 @@ function startLobbyServer(app, options, redisClient) {
         path: "/socket.io",
         cors: {
             origin: corsOrigins,
+            credentials: true,
             methods: ["GET", "POST"]
         }
     });

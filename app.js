@@ -50,7 +50,8 @@ initializeServices().catch(err => {
 app.use(express.json());
 app.use(express.urlencoded({extended: false}));
 app.use(cors({
-    origin: corsOrigins
+    origin: corsOrigins,
+    credentials: true
 }));
 
 app.get('/health', (req, res) => {
