@@ -27,7 +27,6 @@ async function handleUserAuthentication(io, data, socket, redisClient) {
 
     await updateUsersWSAtLobbyData(redisClient, lobbyData, user, socket.id, data.gameUUID);
     await addGameWebSocketsToRedis(redisClient, data.gameUUID, socket.id);
-    await setStatusById(user.id, "IN_GAME", postgresConfig).catch(() => {});
 
     return {UUID: data.gameUUID, Socket: socket.id, UserId: user.id};
 }
