@@ -47,42 +47,14 @@ async function getLobbyData(redisClient, gameUUID) {
     return JSON.parse(redisData)
 }
 
-async function setUserJWT_UUID_Cache(redisClient, JWTToken, UUID, socketId, userId) {
-    await redisClient.hSet(`GameJWT:${JWTToken}`, "UUID", UUID);
-    await redisClient.hSet(`GameJWT:${JWTToken}`, "Socket", socketId);
-    await redisClient.hSet(`GameJWT:${JWTToken}`, "UserId", userId);
-    await redisClient.expire(`GameJWT:${JWTToken}`, 7200);
-}
-
-async function getUserJWTCache(redisClient, JWTToken) {
-    const gameJWT = await redisClient.hGetAll(`GameJWT:${JWTToken}`);
-    if (Object.keys(gameJWT).length === 0) return null;
-
-    return gameJWT;
-}
-
-async function incrementReadyPlayers(redisClient, uuid) {
-    const lobbyDataRaw = await redisClient.hGet(`Game:${uuid}`, "LobbyData");
-    if (!lobbyDataRaw) return null;
-
-    const lobbyData = JSON.parse(lobbyDataRaw);
-
-    if (typeof lobbyData.readyPlayers === 'number' && lobbyData.readyPlayers < lobbyData.players.length) {
-        lobbyData.readyPlayers++;
-    }
-
-    await redisClient.hSet(`Game:${uuid}`, "LobbyData", JSON.stringify(lobbyData));
-
-    return lobbyData;
-}
-
-async function getReadyPlayers(redisClient, uuid) {
-    const lobbyDataRaw = await redisClient.hGet(`Game:${uuid}`, "LobbyData");
-    if (!lobbyDataRaw) return null;
-
-    const lobbyData = JSON.parse(lobbyDataRaw);
-
-    return lobbyData.readyPlayers;
+// Every seat must be accounted for: connected now, or left for good. leaveGame removes the
+// socket from userWS, so comparing userWS.length with players.length would never be true again
+// and a bot turn paused by a failure would not be retried when the remaining player reconnects.
+function arePlayersReady(lobbyData) {
+    if (!lobbyData) return false;
+    const connected = new Set((lobbyData.userWS || []).map(user => user.id));
+    const left = new Set(lobbyData.leftPlayers || []);
+    return (lobbyData.players || []).every(id => connected.has(id) || left.has(id));
 }
 
 
@@ -217,34 +189,6 @@ async function emitOpenBubbles(io, gameUUID, bubbleId, bubbleImg) {
     });
 }
 
-async function addGameJWTsToRedis(redisClient, gameUUID, token) {
-    let userJWTs = await getGameJWTFromRedis(redisClient, gameUUID)
-
-    if (!userJWTs.includes(token)) {
-        userJWTs.push(token);
-        await redisClient.hSet(`Game:${gameUUID}`, `UserJWTs`, JSON.stringify(userJWTs));
-    }
-}
-
-async function getGameJWTFromRedis(redisClient, gameUUID) {
-    let userJWTsStr = await redisClient.hGet(`Game:${gameUUID}`, `UserJWTs`);
-    return userJWTsStr ? JSON.parse(userJWTsStr) : [];
-}
-
-/**
- * Adds a game's web socket wsId to a Redis store
- * using for send OpenBubble and closeBubble actions
- */
-
-async function addGameWebSocketsToRedis(redisClient, gameUUID, wsId) {
-    let userWebSockets = await getGameWebSocketsFromRedis(redisClient, gameUUID)
-
-    if (!userWebSockets.includes(wsId)) {
-        userWebSockets.push(wsId);
-        await redisClient.hSet(`Game:${gameUUID}`, `PlayersSockets`, JSON.stringify(userWebSockets));
-    }
-}
-
 async function getGameWebSocketsFromRedis(redisClient, gameUUID) {
     let userWebSockets = await redisClient.hGet(`Game:${gameUUID}`, `PlayersSockets`);
     return userWebSockets ? JSON.parse(userWebSockets) : [];
@@ -254,6 +198,14 @@ async function getGameWebSocketsFromRedis(redisClient, gameUUID) {
  * Adds a game's web socket wsId to a Redis store
  * using for send guests actions
  */
+
+async function addGameWebSocketsToRedis(redisClient, gameUUID, wsId) {
+    let userWebSockets = await getGameWebSocketsFromRedis(redisClient, gameUUID);
+    if (!userWebSockets.includes(wsId)) {
+        userWebSockets.push(wsId);
+        await redisClient.hSet(`Game:${gameUUID}`, 'PlayersSockets', JSON.stringify(userWebSockets));
+    }
+}
 
 async function addGameWebSocketsGuestsToRedis(redisClient, gameUUID, wsId) {
     let userWebSockets = await getGameWebSocketsGuestsFromRedis(redisClient, gameUUID)
@@ -322,6 +274,7 @@ async function updateUsersWSAtLobbyData(redisClient, lobbyData, userFromJWT, soc
 
     lobbyData.readyPlayers = lobbyData.userWS.length;
     await redisClient.hSet(`Game:${gameUUID}`, 'LobbyData', JSON.stringify(lobbyData));
+    return lobbyData;
 }
 
 // Debug mode ("debug end" in the chat): no turn timers, every turn is played by the bot logic.
@@ -357,13 +310,10 @@ module.exports = {
     setAutoplayCounter,
     isActivePlayer,
     getGamePlayers,
-    setUserJWT_UUID_Cache,
-    getUserJWTCache,
     getLobbyData,
-    incrementReadyPlayers,
     getCurrentGamePlayer,
     setCurrentGamePlayer,
-    getReadyPlayers,
+    arePlayersReady,
     setAction,
     getAction,
     getActionPointer,
@@ -377,7 +327,6 @@ module.exports = {
     emitCloseBubbles,
     emitOpenBubbles,
     emitGameAction,
-    addGameJWTsToRedis,
     addGameWebSocketsToRedis,
     getGameWebSocketsFromRedis,
     addGameWebSocketsGuestsToRedis,
@@ -389,5 +338,4 @@ module.exports = {
     getUserPaused,
     setUserPaused,
     cancelTimer,
-    getGameJWTFromRedis
 }
