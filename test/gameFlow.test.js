@@ -50,7 +50,8 @@ function environment() {
     };
     const events = [];
     const io = {to: target => ({emit: (name, value) => events.push({target, name, value})})};
-    const channel = {publish() {}, ack() {}, consume: async (queue, handler) => { channel.consumer = handler; }};
+    const published = [];
+    const channel = {publish: (exchange, key, content, options) => published.push({exchange, key, content, options}), ack() {}, consume: async (queue, handler) => { channel.consumer = handler; }};
     const socket = id => ({id, handlers: {}, on(name, handler) { this.handlers[name] = handler; }, join: async () => {}});
     async function user(id) {
         const profile = {id, username: `player${id}`, mmr: 2000};
@@ -67,7 +68,7 @@ function environment() {
         });
         await redis.expire('Game:game', 21600);
     }
-    return {redis, io, channel, socket, user, game, events, ttls};
+    return {redis, io, channel, socket, user, game, events, ttls, published};
 }
 
 // No external database is required; cached safe profiles exercise real JWT/auth paths.
@@ -337,6 +338,9 @@ test('a completed game is saved as a replay with every move and kept briefly in 
     assert.deepEqual(over.winners, [{type: 'Player', id: 1}]);
     const [insert] = replayInserts().slice(-1);
     assert.ok(insert, 'replay saved');
+    const completedEvent = e.published.find(event => event.exchange === 'game_events');
+    assert.equal(completedEvent.key, 'game.completed');
+    assert.deepEqual(JSON.parse(completedEvent.content), {gameUUID: 'game'});
     const [uuid, lobbyId, , , players, board, events, summary] = insert.params;
     assert.equal(uuid, 'game');
     assert.equal(lobbyId, undefined);
@@ -381,6 +385,7 @@ test('"debug end" plays every turn automatically to a real end and saves the rep
     const [insert] = replayInserts().slice(-1);
     assert.ok(replayInserts().length > inserts, 'debug game finished and was saved');
     assert.equal(insert.params[8], true);
+    assert.equal(e.published.filter(event => event.exchange === 'game_events').length, 0);
     const log = JSON.parse(insert.params[6]);
     assert.equal(log[0].type, 'debug');
     assert.equal(log.filter(event => event.type === 'match').length, 2);

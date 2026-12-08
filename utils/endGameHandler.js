@@ -32,7 +32,13 @@ async function endGame(io, redisClient, rabbitMQChannel, gameUUID, reason = 'com
         return;
     }
     try {
-        await saveReplay(postgresConfig, await buildReplay(redisClient, gameUUID, lobby));
+        const replay = await buildReplay(redisClient, gameUUID, lobby);
+        await saveReplay(postgresConfig, replay);
+        // Analytics updates MMR from the event; debug games are not rated.
+        if (!replay.debug) {
+            rabbitMQChannel.publish('game_events', 'game.completed',
+                Buffer.from(JSON.stringify({gameUUID})), {persistent: true});
+        }
     } catch (error) {
         logger.error(`Failed to save the replay of game ${gameUUID}:`, error);
     }

@@ -31,6 +31,8 @@ async function setupRabbitMQ(channel) {
     // pick it up, so a replica restart does not lose the action.
     await channel.assertQueue('game_task_fired', {durable: true});
     await channel.bindQueue('game_task_fired', 'game_timer_delayed', 'task');
+    // Consumed by the analytics worker to rate finished games.
+    await channel.assertExchange('game_events', 'topic', {durable: true});
 }
 
 function scheduleTask(channel, payload, delayMs) {
