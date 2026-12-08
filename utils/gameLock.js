@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const {randomUUID} = require('node:crypto');
 
 // Ordering for one game (or lobby) across all replicas. A local promise chain keeps the common
@@ -46,7 +47,7 @@ async function withDistributedLock(key, action) {
     const leaseKey = LOCK_PREFIX + key;
     const renewal = setInterval(() => {
         redisClient.eval(renewScript, {keys: [leaseKey], arguments: [token, String(LEASE_MS)]})
-            .catch(error => console.error('Lock renewal failed:', error));
+            .catch(error => logger.error('Lock renewal failed:', error));
     }, RENEW_MS);
     renewal.unref();
 
@@ -55,7 +56,7 @@ async function withDistributedLock(key, action) {
     } finally {
         clearInterval(renewal);
         await redisClient.eval(releaseScript, {keys: [leaseKey], arguments: [token]})
-            .catch(error => console.error('Lock release failed:', error));
+            .catch(error => logger.error('Lock release failed:', error));
     }
 }
 

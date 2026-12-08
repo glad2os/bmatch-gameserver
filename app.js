@@ -1,3 +1,4 @@
+const logger = require('./utils/logger');
 const express = require('express');
 const redis = require('redis');
 const cors = require("cors");
@@ -8,6 +9,7 @@ const {ensureReplayTable} = require("./utils/replayStore");
 const {startLobbyServer} = require('./servers/lobbyServer');
 const {startGameServer} = require('./servers/gameServer');
 const {configureGameLock, whenGameLocksIdle} = require('./utils/gameLock');
+const {registry, configureMetrics, trackConnections, recordError} = require('./utils/metrics');
 const {connect} = require("amqplib");
 const {createAdapter} = require('@socket.io/redis-adapter');
 
@@ -41,7 +43,7 @@ const initializeServices = async () => {
         reconnectStrategy: retries => Math.min(100 * retries, 3000),
     });
 
-    redisClient.on('error', err => console.log('Redis Client Error', err));
+    redisClient.on('error', err => logger.info('Redis Client Error', err));
     await redisClient.connect();
     configureGameLock(redisClient);
 
@@ -49,8 +51,8 @@ const initializeServices = async () => {
     // the lobby and game servers from receiving each other's packets.
     adapterPub = redisClient.duplicate();
     adapterSub = redisClient.duplicate();
-    adapterPub.on('error', err => console.log('Socket adapter pub error', err));
-    adapterSub.on('error', err => console.log('Socket adapter sub error', err));
+    adapterPub.on('error', err => logger.info('Socket adapter pub error', err));
+    adapterSub.on('error', err => logger.info('Socket adapter sub error', err));
     await Promise.all([adapterPub.connect(), adapterSub.connect()]);
     const lobbyAdapter = createAdapter(adapterPub, adapterSub, {key: 'bmatch-lobby'});
     const gameAdapter = createAdapter(adapterPub, adapterSub, {key: 'bmatch-game'});
@@ -59,31 +61,36 @@ const initializeServices = async () => {
 
     rabbitMQConnection = await connect(`amqp://${rabbitMQConfig.user}:${rabbitMQConfig.pass}@${rabbitMQConfig.host}:${rabbitMQConfig.port}`);
     rabbitMQChannel = await rabbitMQConnection.createChannel();
-    console.log(`Connected to RabbitMQ at ${rabbitMQConfig.host}:${rabbitMQConfig.port}`)
+    configureMetrics(redisClient, rabbitMQChannel);
+    logger.info(`Connected to RabbitMQ at ${rabbitMQConfig.host}:${rabbitMQConfig.port}`)
 
     // Turn timers and follow-up tasks live in RabbitMQ; without it a replica is useless.
     // Exit so the orchestrator gives us a fresh process instead of a silent half-service.
-    rabbitMQConnection.on('error', err => console.error('RabbitMQ connection error:', err));
+    rabbitMQConnection.on('error', err => logger.error('RabbitMQ connection error:', err));
     rabbitMQConnection.on('close', () => {
         if (shuttingDown) return;
-        console.error('RabbitMQ connection closed');
+        logger.error('RabbitMQ connection closed');
         process.exit(1);
     });
 
-    socketServers.push(startLobbyServer(app, options, redisClient, lobbyAdapter));
-    socketServers.push(await startGameServer(app, options, redisClient, rabbitMQChannel, gameAdapter));
+    const lobby = startLobbyServer(app, options, redisClient, lobbyAdapter);
+    trackConnections(lobby.io, 'lobby');
+    socketServers.push(lobby);
+    const game = await startGameServer(app, options, redisClient, rabbitMQChannel, gameAdapter);
+    trackConnections(game.io, 'game');
+    socketServers.push(game);
 }
 
 const shutdown = async signal => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`${signal} received, shutting down`);
+    logger.info(`${signal} received, shutting down`);
 
     // Stop accepting connections, give in-flight locked actions a moment to finish.
     await Promise.allSettled(socketServers.map(({io}) => new Promise(resolve => io.close(resolve))));
     await Promise.race([whenGameLocksIdle(), sleep(10_000)]);
 
-    await new Promise(resolve => rabbitMQConnection ? rabbitMQConnection.close(resolve) : resolve()).catch(console.error);
+    await new Promise(resolve => rabbitMQConnection ? rabbitMQConnection.close(resolve) : resolve()).catch(logger.error);
     await Promise.allSettled([adapterPub?.quit(), adapterSub?.quit(), redisClient?.quit()]
         .filter(Boolean));
     process.exit(0);
@@ -93,7 +100,8 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
 initializeServices().catch(err => {
-    console.error("Failed to initialize services:", err);
+    logger.error("Failed to initialize services:", err);
+    recordError('startup');
     process.exit(1);
 });
 
@@ -103,6 +111,11 @@ app.use(cors({
     origin: corsOrigins,
     credentials: true
 }));
+
+app.get('/metrics', async (req, res) => {
+    res.set('Content-Type', registry.contentType);
+    res.send(await registry.metrics());
+});
 
 app.get('/health', (req, res) => {
     if (shuttingDown) return res.status(503).send("Server is shutting down");

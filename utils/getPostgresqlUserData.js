@@ -1,9 +1,10 @@
+const logger = require('../utils/logger');
 const {Pool} = require('pg');
 let pool;
 function getPool(config) {
     if (!pool) {
         pool = new Pool(config);
-        pool.on('error', error => console.error('PostgreSQL pool error:', error));
+        pool.on('error', error => logger.error('PostgreSQL pool error:', error));
     }
     return pool;
 }

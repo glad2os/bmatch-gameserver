@@ -1,3 +1,4 @@
+const logger = require('./utils/logger');
 const https = require('https');
 const { Server } = require("socket.io");
 const {socketAuth} = require('../utils/socketAuth');
@@ -34,7 +35,7 @@ function startLobbyServer(app, options, redisClient, adapter) {
     });
 
     server.listen(8004, () => {
-        console.log("Lobby Socket.IO server is running on 8004");
+        logger.info("Lobby Socket.IO server is running on 8004");
     });
     return {server, io};
 }

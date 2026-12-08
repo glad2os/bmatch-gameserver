@@ -1,3 +1,4 @@
+const logger = require('./utils/logger');
 const https = require('https');
 const http = require('http');
 const { Server } = require("socket.io");
@@ -46,7 +47,7 @@ async function startGameServer(app, options, redisClient, rabbitMQChannel, adapt
     await listenForTaskMessages(io, redisClient, rabbitMQChannel);
 
     server.listen(8005, () => {
-        console.log("Game Socket.IO server is running on 8005");
+        logger.info("Game Socket.IO server is running on 8005");
     });
     return {server, io};
 }

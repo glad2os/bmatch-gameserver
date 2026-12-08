@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const {
     getLobbyData, getGamePlayers, getCurrentGamePlayer, setCurrentGamePlayer,
     getReadyPlayers, getActionPointer, getGameArea, getUserFromRedisByUserId,
@@ -18,6 +19,7 @@ const {withGameLock} = require('../utils/gameLock');
 const {recordEvent, playerRef} = require('../utils/gameEvents');
 const {idleGameTimeoutMs} = require('../config/config');
 const {tokenOf, reply} = require('../utils/socketAuth');
+const {observeTurn, recordError} = require('../utils/metrics');
 
 async function setupRabbitMQ(channel) {
     await channel.assertExchange('game_timer_delayed', 'x-delayed-message', {
@@ -84,7 +86,7 @@ async function runBotTurns(io, redisClient, channel, uuid) {
         await performBotActions(io, redisClient, {gameUUID: uuid}, channel, action => withGameLock(uuid, action));
     } catch (error) {
         failed = true;
-        console.error('Bot turn failed:', error);
+        logger.error('Bot turn failed:', error);
     }
     await withGameLock(uuid, async () => {
         await redisClient.del(botRunningKey(uuid));
@@ -92,7 +94,7 @@ async function runBotTurns(io, redisClient, channel, uuid) {
         // After a failure, leave the game paused on the bot; the next join retries the turn.
         if (failed) return;
         await continueTurn(io, redisClient, channel, uuid);
-    }).catch(error => console.error('Failed to finish bot turn:', error));
+    }).catch(error => logger.error('Failed to finish bot turn:', error));
 }
 
 async function listenForTaskMessages(io, redisClient, channel) {
@@ -130,7 +132,8 @@ async function listenForTaskMessages(io, redisClient, channel) {
                 }
             });
         } catch (error) {
-            console.error('Game task failed:', error);
+            logger.error('Game task failed:', error);
+            recordError('task');
         }
     });
 }
@@ -154,7 +157,10 @@ async function listenForExpiredMessages(io, redisClient, channel) {
                 const lastMoveAt = Number(await redisClient.hGet(`Game:${uuid}`, 'LastMoveAt'));
                 if (!lastMoveAt) {
                     await redisClient.hSet(`Game:${uuid}`, 'LastMoveAt', String(Date.now()));
-                } else if (Date.now() - lastMoveAt >= idleGameTimeoutMs) {
+                } else {
+                    observeTurn((Date.now() - lastMoveAt) / 1000);
+                }
+                if (lastMoveAt && Date.now() - lastMoveAt >= idleGameTimeoutMs) {
                     await endGame(io, redisClient, channel, uuid, 'abandoned');
                     return;
                 }
@@ -177,7 +183,7 @@ async function listenForExpiredMessages(io, redisClient, channel) {
                 }
             });
         } catch (error) {
-            console.error('Failed to process expired game timer:', error);
+            logger.error('Failed to process expired game timer:', error);
         }
     });
 }
@@ -250,7 +256,7 @@ function disconnectServer(io, socket, redisClient) {
                 }
             });
         } catch (error) {
-            console.error('Failed to remove game socket:', error);
+            logger.error('Failed to remove game socket:', error);
         }
     });
 }
