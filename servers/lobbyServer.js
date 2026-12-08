@@ -3,6 +3,7 @@ const https = require('https');
 const { Server } = require("socket.io");
 const {socketAuth} = require('../utils/socketAuth');
 const {rateLimit} = require('../utils/rateLimit');
+const {findGame, startMatchmaking} = require('../sockets/matchmaking');
 const {corsOrigins} = require('../config/config');
 const { joinLobby, disconnectLobby, generateGame } = require("./../sockets/lobbyws");
 const http = require("http");
@@ -31,9 +32,11 @@ function startLobbyServer(app, options, redisClient, adapter) {
     io.on('connection', socket => {
         joinLobby(io, socket, redisClient);
         disconnectLobby(io, socket, redisClient);
-        generateGame(io, socket, redisClient)
+        generateGame(io, socket, redisClient);
+        findGame(io, socket, redisClient);
     });
 
+    startMatchmaking(io, redisClient);
     server.listen(8004, () => {
         logger.info("Lobby Socket.IO server is running on 8004");
     });
