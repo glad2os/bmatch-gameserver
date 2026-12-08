@@ -47,4 +47,9 @@ test('binds the delayed queue before any timer can be published', async () => {
     });
     assert.equal(calls[0][2], 'x-delayed-message');
     assert.deepEqual(calls[2], ['bind', 'game_timer_fired', 'game_timer_delayed', 'fire']);
+    // The analytics queue is declared by the producer too, and has a dead-letter queue.
+    assert.ok(calls.some(call => call[0] === 'queue' && call[1] === 'analytics_game_completed.dlq'));
+    const analytics = calls.find(call => call[0] === 'queue' && call[1] === 'analytics_game_completed');
+    assert.equal(analytics[2].arguments['x-dead-letter-routing-key'], 'analytics_game_completed.dlq');
+    assert.ok(calls.some(call => call[0] === 'bind' && call[1] === 'analytics_game_completed'));
 });

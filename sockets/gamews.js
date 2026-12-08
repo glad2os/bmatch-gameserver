@@ -31,8 +31,18 @@ async function setupRabbitMQ(channel) {
     // pick it up, so a replica restart does not lose the action.
     await channel.assertQueue('game_task_fired', {durable: true});
     await channel.bindQueue('game_task_fired', 'game_timer_delayed', 'task');
-    // Consumed by the analytics worker to rate finished games.
+    // Declared here, not only by the analytics worker, so games finished while the worker is down
+    // are still queued. Repeated failures land in the dead-letter queue.
     await channel.assertExchange('game_events', 'topic', {durable: true});
+    await channel.assertQueue('analytics_game_completed.dlq', {durable: true});
+    await channel.assertQueue('analytics_game_completed', {
+        durable: true,
+        arguments: {
+            'x-dead-letter-exchange': '',
+            'x-dead-letter-routing-key': 'analytics_game_completed.dlq'
+        }
+    });
+    await channel.bindQueue('analytics_game_completed', 'game_events', 'game.completed');
 }
 
 function scheduleTask(channel, payload, delayMs) {
