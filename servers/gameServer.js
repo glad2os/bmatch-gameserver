@@ -1,4 +1,4 @@
-const logger = require('./utils/logger');
+const logger = require('../utils/logger');
 const https = require('https');
 const http = require('http');
 const { Server } = require("socket.io");
