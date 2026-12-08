@@ -1,6 +1,7 @@
 const https = require('https');
 const { Server } = require("socket.io");
 const {socketAuth} = require('../utils/socketAuth');
+const {corsOrigins} = require('../config/config');
 const { joinLobby, disconnectLobby, generateGame } = require("./../sockets/lobbyws");
 const http = require("http");
 const useTLS = process.env.USE_TLS === 'true';
@@ -13,7 +14,7 @@ function startLobbyServer(app, options, redisClient) {
     const io = new Server(server, {
         path: "/socket.io",
         cors: {
-            origin: '*',
+            origin: corsOrigins,
             methods: ["GET", "POST"]
         }
     });

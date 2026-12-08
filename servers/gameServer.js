@@ -2,6 +2,7 @@ const https = require('https');
 const http = require('http');
 const { Server } = require("socket.io");
 const {socketAuth} = require('../utils/socketAuth');
+const {corsOrigins} = require('../config/config');
 const {joinServer, disconnectServer, openedBubble, chatMessage, ping, initExpirationSubscriber, userPause, leaveGame,
     setupRabbitMQ, listenForExpiredMessages
 } = require("../sockets/gamews");
@@ -17,7 +18,7 @@ async function startGameServer(app, options, redisClient, rabbitMQChannel) {
     const io = new Server(server, {
         path: "/socket.io",
         cors: {
-            origin: '*',
+            origin: corsOrigins,
             methods: ["GET", "POST"]
         }
     });

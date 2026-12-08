@@ -25,6 +25,20 @@ validateProductionSecrets(env);
 
 const JWTToken = env.JWT_TOKEN || DEFAULT_JWT_TOKEN;
 
+/**
+ * Browser origins allowed to open the socket and REST endpoints. Comma-separated
+ * CORS_ORIGINS overrides the defaults, matching the gateway's bmatch.cors.origins.
+ * Credentials are sent as the JWT in the handshake, so a wildcard is usable too.
+ */
+const parseCorsOrigins = (value) => value.split(',')
+    .map(origin => origin.trim())
+    .filter(origin => origin.length > 0);
+
+const corsOrigins = parseCorsOrigins(env.CORS_ORIGINS
+    || (env.NODE_ENV === 'production'
+        ? 'https://bubblematch.io,http://bubblematch.io'
+        : 'http://localhost:5173,http://127.0.0.1:5173'));
+
 // A game with no human move for this long is treated as abandoned and ended on the next turn timeout.
 const idleGameTimeoutMs = Number(env.GAME_IDLE_TIMEOUT_SECONDS || 300) * 1000;
 
@@ -55,6 +69,8 @@ module.exports = {
     JWTToken,
     idleGameTimeoutMs,
     validateProductionSecrets,
+    parseCorsOrigins,
+    corsOrigins,
     DEFAULT_JWT_TOKEN,
     DEFAULT_DB_PASSWORD
 };

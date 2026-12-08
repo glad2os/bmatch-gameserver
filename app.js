@@ -3,7 +3,7 @@ const redis = require('redis');
 const cors = require("cors");
 const fs = require('fs');
 const path = require('path');
-const {redisConfig, rabbitMQConfig, postgresConfig} = require("./config/config");
+const {redisConfig, rabbitMQConfig, postgresConfig, corsOrigins} = require("./config/config");
 const {ensureReplayTable} = require("./utils/replayStore");
 const {startLobbyServer} = require('./servers/lobbyServer');
 const {startGameServer} = require('./servers/gameServer');
@@ -50,7 +50,7 @@ initializeServices().catch(err => {
 app.use(express.json());
 app.use(express.urlencoded({extended: false}));
 app.use(cors({
-    origin: '*'
+    origin: corsOrigins
 }));
 
 app.get('/health', (req, res) => {
