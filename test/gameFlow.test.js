@@ -243,6 +243,42 @@ test('bot turn runs in the background and does not hold the game lock between cl
     assert.deepEqual(log[5].player, {type: 'Player', id: 1});
 });
 
+test('a reconnect resumes a bot turn left paused by a failure after another player left', async () => {
+    const e = environment(); await e.game(); await e.user(2);
+    // The state runBotTurns leaves behind when it fails: the substitute is current, the game is
+    // paused on it and the BotRunning lock is gone. The leaver is no longer in userWS.
+    const substitute = {
+        id: 'bot-for-1', username: 'player1 (bot)', type: 'Bot', lastSuccessfulAttempt: 0,
+        seatOf: 1, replaces: {type: 'Player', id: 1}
+    };
+    await e.redis.hSet('Game:game', {
+        LobbyData: JSON.stringify({
+            players: [1, 2], leftPlayers: [1], userWS: [], bots: [substitute], readyPlayers: 0
+        }),
+        CurrentPlayer: JSON.stringify(substitute),
+        GameArea: JSON.stringify(Array.from({length: 100}, (_, i) => i + 1)),
+        GamePaused: 'true', LastMoveAt: String(Date.now())
+    });
+
+    const socket = await e.authenticate(e.socket('ws2'), 2);
+    joinServer(e.io, socket, e.redis, e.channel);
+    const joined = await new Promise(resolve => socket.handlers.join({gameUUID: 'game'}, resolve));
+    assert.equal(joined.player, true);
+    // readyPlayers stays at one socket, but the left seat still counts as filled.
+    assert.equal(JSON.parse(await e.redis.hGet('Game:game', 'LobbyData')).readyPlayers, 1);
+
+    const deadline = Date.now() + 15000;
+    let current;
+    while (Date.now() < deadline) {
+        current = JSON.parse(await e.redis.hGet('Game:game', 'CurrentPlayer'));
+        if (current.type === 'Player' && current.id === 2) break;
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.deepEqual([current.type, current.id], ['Player', 2]);
+    assert.equal(await e.redis.hGet('Game:game', 'GamePaused'), 'false');
+    assert.equal(await e.redis.exists('Game:game:BotRunning'), 0);
+});
+
 test('guests receive action zero and disconnect removes socket tracking', async () => {
     const e = environment(); await e.game(); await e.user(1); await e.user(2);
     const socket = e.socket('guest');

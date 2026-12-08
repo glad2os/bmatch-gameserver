@@ -1,7 +1,7 @@
 const logger = require('../utils/logger');
 const {
     getLobbyData, getGamePlayers, getCurrentGamePlayer, setCurrentGamePlayer,
-    getReadyPlayers, getActionPointer, getGameArea, getUserFromRedisByUserId,
+    arePlayersReady, getActionPointer, getGameArea, getUserFromRedisByUserId,
     setAction, setActionPointer, getAction, setPaused, getPaused, setNextPlayer,
     emitOpenBubbles, emitCloseBubbles, emitGameAction, getGameWebSocketsFromRedis,
     getGameUUIDByGameWS, setTimer, getUserPaused, setUserPaused,
@@ -225,9 +225,9 @@ function joinServer(io, socket, redisClient, channel) {
                 const auth = userId && await handleUserAuthentication(io, data, socket, redisClient);
                 if (!auth) await addGameWebSocketsGuestsToRedis(redisClient, uuid, socket.id);
                 let current = await getCurrentGamePlayer(redisClient, uuid);
+                // Read after authentication so the reconnect is already in userWS.
                 const lobby = await getLobbyData(redisClient, uuid);
-                const ready = await getReadyPlayers(redisClient, uuid);
-                if (auth && ready === lobby.players.length) {
+                if (auth && arePlayersReady(lobby)) {
                     if (!current) {
                         current = players[0];
                         await setCurrentGamePlayer(redisClient, uuid, current);

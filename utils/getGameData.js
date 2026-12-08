@@ -47,13 +47,14 @@ async function getLobbyData(redisClient, gameUUID) {
     return JSON.parse(redisData)
 }
 
-async function getReadyPlayers(redisClient, uuid) {
-    const lobbyDataRaw = await redisClient.hGet(`Game:${uuid}`, "LobbyData");
-    if (!lobbyDataRaw) return null;
-
-    const lobbyData = JSON.parse(lobbyDataRaw);
-
-    return lobbyData.readyPlayers;
+// Every seat must be accounted for: connected now, or left for good. leaveGame removes the
+// socket from userWS, so comparing userWS.length with players.length would never be true again
+// and a bot turn paused by a failure would not be retried when the remaining player reconnects.
+function arePlayersReady(lobbyData) {
+    if (!lobbyData) return false;
+    const connected = new Set((lobbyData.userWS || []).map(user => user.id));
+    const left = new Set(lobbyData.leftPlayers || []);
+    return (lobbyData.players || []).every(id => connected.has(id) || left.has(id));
 }
 
 
@@ -273,6 +274,7 @@ async function updateUsersWSAtLobbyData(redisClient, lobbyData, userFromJWT, soc
 
     lobbyData.readyPlayers = lobbyData.userWS.length;
     await redisClient.hSet(`Game:${gameUUID}`, 'LobbyData', JSON.stringify(lobbyData));
+    return lobbyData;
 }
 
 // Debug mode ("debug end" in the chat): no turn timers, every turn is played by the bot logic.
@@ -311,7 +313,7 @@ module.exports = {
     getLobbyData,
     getCurrentGamePlayer,
     setCurrentGamePlayer,
-    getReadyPlayers,
+    arePlayersReady,
     setAction,
     getAction,
     getActionPointer,
