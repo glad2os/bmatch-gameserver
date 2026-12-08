@@ -1,6 +1,7 @@
 const https = require('https');
 const { Server } = require("socket.io");
 const {socketAuth} = require('../utils/socketAuth');
+const {rateLimit} = require('../utils/rateLimit');
 const {corsOrigins} = require('../config/config');
 const { joinLobby, disconnectLobby, generateGame } = require("./../sockets/lobbyws");
 const http = require("http");
@@ -21,6 +22,7 @@ function startLobbyServer(app, options, redisClient) {
 
     // The JWT comes once, with the handshake; handlers read it from socket.data.
     io.use(socketAuth);
+    io.use(rateLimit);
 
     io.on('connection', socket => {
         joinLobby(io, socket, redisClient);

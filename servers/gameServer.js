@@ -2,6 +2,7 @@ const https = require('https');
 const http = require('http');
 const { Server } = require("socket.io");
 const {socketAuth} = require('../utils/socketAuth');
+const {rateLimit} = require('../utils/rateLimit');
 const {corsOrigins} = require('../config/config');
 const {joinServer, disconnectServer, openedBubble, chatMessage, ping, initExpirationSubscriber, userPause, leaveGame,
     setupRabbitMQ, listenForExpiredMessages
@@ -25,6 +26,7 @@ async function startGameServer(app, options, redisClient, rabbitMQChannel) {
 
     // The JWT comes once, with the handshake; handlers read it from socket.data.
     io.use(socketAuth);
+    io.use(rateLimit);
 
     io.on('connection', async socket => {
         joinServer(io, socket, redisClient, rabbitMQChannel);
