@@ -4,7 +4,7 @@ let pool;
 function getPool(config) {
     if (!pool) {
         pool = new Pool(config);
-        pool.on('error', error => logger.error('PostgreSQL pool error:', error));
+        pool.on('error', error => logger.error({err: error}, 'PostgreSQL pool error:'));
     }
     return pool;
 }

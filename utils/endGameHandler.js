@@ -19,7 +19,7 @@ async function endGame(io, redisClient, rabbitMQChannel, gameUUID, reason = 'com
         try {
             await setStatusById(id, "REGISTERED", postgresConfig);
         } catch (error) {
-            logger.error(`Failed to reset status for user ${id}:`, error);
+            logger.error({err: error}, `Failed to reset status for user ${id}:`);
         }
         // Do not remove a mapping created by a subsequent game.
         if (await redisClient.get(`UserGame:${id}`) === gameUUID) {
@@ -40,7 +40,7 @@ async function endGame(io, redisClient, rabbitMQChannel, gameUUID, reason = 'com
                 Buffer.from(JSON.stringify({gameUUID})), {persistent: true});
         }
     } catch (error) {
-        logger.error(`Failed to save the replay of game ${gameUUID}:`, error);
+        logger.error({err: error}, `Failed to save the replay of game ${gameUUID}:`);
     }
     for (const gameKey of [key, `${key}:TimerStart`, eventsKey(gameUUID)]) {
         await redisClient.expire(gameKey, 600);
@@ -55,7 +55,7 @@ async function gameOverSummary(redisClient, gameUUID, reason) {
         const debug = await redisClient.hGet(`Game:${gameUUID}`, 'Debug') === '1';
         return {reason, debug, pairs, winners};
     } catch (error) {
-        logger.error(`Failed to summarize game ${gameUUID}:`, error);
+        logger.error({err: error}, `Failed to summarize game ${gameUUID}:`);
         return {reason};
     }
 }

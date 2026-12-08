@@ -47,7 +47,7 @@ async function withDistributedLock(key, action) {
     const leaseKey = LOCK_PREFIX + key;
     const renewal = setInterval(() => {
         redisClient.eval(renewScript, {keys: [leaseKey], arguments: [token, String(LEASE_MS)]})
-            .catch(error => logger.error('Lock renewal failed:', error));
+            .catch(error => logger.error({err: error}, 'Lock renewal failed:'));
     }, RENEW_MS);
     renewal.unref();
 
@@ -56,7 +56,7 @@ async function withDistributedLock(key, action) {
     } finally {
         clearInterval(renewal);
         await redisClient.eval(releaseScript, {keys: [leaseKey], arguments: [token]})
-            .catch(error => logger.error('Lock release failed:', error));
+            .catch(error => logger.error({err: error}, 'Lock release failed:'));
     }
 }
 

@@ -31,7 +31,7 @@ function findGame(io, socket, redisClient) {
     });
 
     socket.on('disconnect', () => remove(redisClient, socket.id).catch(error =>
-        logger.error('Failed to remove socket from matchmaking:', error)));
+        logger.error({err: error}, 'Failed to remove socket from matchmaking:')));
 }
 
 async function remove(redisClient, socketId) {
@@ -63,7 +63,7 @@ async function startGame(io, redisClient, realIds, bots) {
         try {
             await setStatusById(id, 'IN_GAME', postgresConfig);
         } catch (error) {
-            logger.error(`Failed to set the game status of user ${id}:`, error);
+            logger.error({err: error}, `Failed to set the game status of user ${id}:`);
         }
         const socketId = await redisClient.hGet(entryKey(id), 'socket');
         await redisClient.zRem(QUEUE, String(id));
@@ -108,7 +108,7 @@ async function matchOnce(io, redisClient) {
 
 function startMatchmaking(io, redisClient) {
     const timer = setInterval(() => matchOnce(io, redisClient)
-        .catch(error => logger.error('Matchmaking pass failed:', error)), matchmaking.intervalMs);
+        .catch(error => logger.error({err: error}, 'Matchmaking pass failed:')), matchmaking.intervalMs);
     timer.unref();
     return () => clearInterval(timer);
 }

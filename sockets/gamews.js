@@ -88,7 +88,7 @@ async function runBotTurns(io, redisClient, channel, uuid) {
         await performBotActions(io, redisClient, {gameUUID: uuid}, channel, action => withGameLock(uuid, action));
     } catch (error) {
         failed = true;
-        logger.error('Bot turn failed:', error);
+        logger.error({err: error}, 'Bot turn failed:');
     }
     await withGameLock(uuid, async () => {
         await redisClient.del(botRunningKey(uuid));
@@ -96,7 +96,7 @@ async function runBotTurns(io, redisClient, channel, uuid) {
         // After a failure, leave the game paused on the bot; the next join retries the turn.
         if (failed) return;
         await continueTurn(io, redisClient, channel, uuid);
-    }).catch(error => logger.error('Failed to finish bot turn:', error));
+    }).catch(error => logger.error({err: error}, 'Failed to finish bot turn:'));
 }
 
 async function listenForTaskMessages(io, redisClient, channel) {
@@ -134,7 +134,7 @@ async function listenForTaskMessages(io, redisClient, channel) {
                 }
             });
         } catch (error) {
-            logger.error('Game task failed:', error);
+            logger.error({err: error}, 'Game task failed:');
             recordError('task');
         }
     });
@@ -185,7 +185,7 @@ async function listenForExpiredMessages(io, redisClient, channel) {
                 }
             });
         } catch (error) {
-            logger.error('Failed to process expired game timer:', error);
+            logger.error({err: error}, 'Failed to process expired game timer:');
         }
     });
 }
@@ -258,7 +258,7 @@ function disconnectServer(io, socket, redisClient) {
                 }
             });
         } catch (error) {
-            logger.error('Failed to remove game socket:', error);
+            logger.error({err: error}, 'Failed to remove game socket:');
         }
     });
 }

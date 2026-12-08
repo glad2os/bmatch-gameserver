@@ -137,9 +137,9 @@ function disconnectLobby(io, socket, redisClient) {
                     await setLobbyPlayersData(redisClient, lobbyId, remaining);
                     await emitPlayerListToLobby(io, redisClient, lobbyId);
                 }
-            }).catch(error => logger.error('Error handling lobby disconnect:', error)), 10000).unref();
+            }).catch(error => logger.error({err: error}, 'Error handling lobby disconnect:')), 10000).unref();
         } catch (error) {
-            logger.error('Error handling lobby disconnect:', error);
+            logger.error({err: error}, 'Error handling lobby disconnect:');
         }
     });
 }

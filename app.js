@@ -66,7 +66,7 @@ const initializeServices = async () => {
 
     // Turn timers and follow-up tasks live in RabbitMQ; without it a replica is useless.
     // Exit so the orchestrator gives us a fresh process instead of a silent half-service.
-    rabbitMQConnection.on('error', err => logger.error('RabbitMQ connection error:', err));
+    rabbitMQConnection.on('error', err => logger.error({err: err}, 'RabbitMQ connection error:'));
     rabbitMQConnection.on('close', () => {
         if (shuttingDown) return;
         logger.error('RabbitMQ connection closed');
@@ -100,7 +100,7 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
 initializeServices().catch(err => {
-    logger.error("Failed to initialize services:", err);
+    logger.error({err}, "Failed to initialize services:");
     recordError('startup');
     process.exit(1);
 });
