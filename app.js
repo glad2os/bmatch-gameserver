@@ -54,7 +54,7 @@ const initializeServices = async () => {
         reconnectStrategy: retries => Math.min(100 * retries, 3000),
     });
 
-    redisClient.on('error', err => logger.info('Redis Client Error', err));
+    redisClient.on('error', err => logger.error({err}, 'Redis client error'));
     await redisClient.connect();
     configureGameLock(redisClient);
 
@@ -62,8 +62,8 @@ const initializeServices = async () => {
     // the lobby and game servers from receiving each other's packets.
     adapterPub = redisClient.duplicate();
     adapterSub = redisClient.duplicate();
-    adapterPub.on('error', err => logger.info('Socket adapter pub error', err));
-    adapterSub.on('error', err => logger.info('Socket adapter sub error', err));
+    adapterPub.on('error', err => logger.error({err}, 'Socket adapter pub error'));
+    adapterSub.on('error', err => logger.error({err}, 'Socket adapter sub error'));
     await Promise.all([adapterPub.connect(), adapterSub.connect()]);
     const lobbyAdapter = createAdapter(adapterPub, adapterSub, {key: 'bmatch-lobby'});
     const gameAdapter = createAdapter(adapterPub, adapterSub, {key: 'bmatch-game'});
