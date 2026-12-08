@@ -4,8 +4,8 @@ const {withGameLock} = require('../utils/gameLock');
 const {generateArea} = require('../gameLogic/areaGenerator');
 const {setStatusById} = require('../utils/getPostgresqlUserData');
 const {postgresConfig, matchmaking} = require('../config/config');
-const {extractAndVerifyJWT, emitSystemMessage} = require('../utils/getLobbyData');
-const {tokenOf} = require('../utils/socketAuth');
+const {emitSystemMessage} = require('../utils/getLobbyData');
+const {socketUser} = require('../utils/socketAuth');
 
 const QUEUE = 'Matchmaking';
 const entryKey = id => `Matchmaking:${id}`;
@@ -15,7 +15,8 @@ const entryKey = id => `Matchmaking:${id}`;
 function findGame(io, socket, redisClient) {
     socket.on('findGame', async (data = {}) => {
         try {
-            const user = await extractAndVerifyJWT(tokenOf(socket, data), redisClient);
+            const user = await socketUser(redisClient, socket);
+            if (!user) throw new Error('Sign in to play');
             const active = await redisClient.get(`UserGame:${user.id}`);
             if (active) return socket.emit('activeGame', {uuid: active});
 

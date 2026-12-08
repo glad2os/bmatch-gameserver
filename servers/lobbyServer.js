@@ -26,7 +26,7 @@ function startLobbyServer(app, options, redisClient, adapter) {
     if (adapter) io.adapter(adapter);
 
     // The JWT comes once, with the handshake; handlers read it from socket.data.
-    io.use(socketAuth);
+    io.use((socket, next) => socketAuth(socket, next, redisClient));
     io.use(rateLimit);
 
     io.on('connection', socket => {

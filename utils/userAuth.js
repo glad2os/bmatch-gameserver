@@ -1,65 +1,35 @@
 const {
-    getUserJWTCache,
     linkUserWithWebSocket,
     getLobbyData,
-    setUserJWT_UUID_Cache,
     updateUsersWSAtLobbyData,
-    addGameWebSocketsToRedis,
-    addGameJWTsToRedis, addGameWebSocketsGuestsToRedis, incrementReadyPlayers, isActivePlayer
+    addGameWebSocketsToRedis, addGameWebSocketsGuestsToRedis, isActivePlayer
 } = require("./getGameData");
-const {extractAndVerifyJWT} = require("./getLobbyData");
+const {getCachedUserProfile} = require("./userProfileCache");
 const {setStatusById} = require("./getPostgresqlUserData");
 const {postgresConfig} = require("../config/config");
 
+// Binds the socket to its seat using the user id that socketAuth verified at handshake time.
+// Called on every join, so it must be idempotent: a reconnect with a fresh access token is still
+// the same player, and readyPlayers is the number of distinct players rather than of connections.
 async function handleUserAuthentication(io, data, socket, redisClient) {
-    const currentUser = await getUserJWTCache(redisClient, data.token);
+    const userId = socket.data?.userId;
+    if (!userId) return false;
 
-    // all users ws
+    const user = await getCachedUserProfile(redisClient, userId);
     await linkUserWithWebSocket(redisClient, data.gameUUID, socket.id);
 
-    if (!currentUser) {
-        return await authenticateNewUser(io, data, socket, redisClient);
-    }
-
-    const userFromJWT = await extractAndVerifyJWT(data.token, redisClient);
     const lobbyData = await getLobbyData(redisClient, data.gameUUID);
-    const isGamePlayer = isActivePlayer(lobbyData, userFromJWT.id);
-
-    if (!isGamePlayer) {
+    if (!isActivePlayer(lobbyData, user.id)) {
+        // Spectators and guests can watch but do not fill a seat.
+        await addGameWebSocketsGuestsToRedis(redisClient, data.gameUUID, socket.id);
         return false;
     }
 
-    await setUserJWT_UUID_Cache(redisClient, data.token, data.gameUUID, socket.id, userFromJWT.id);
-    await updateUsersWSAtLobbyData(redisClient, lobbyData, userFromJWT, socket.id, data.gameUUID);
+    await updateUsersWSAtLobbyData(redisClient, lobbyData, user, socket.id, data.gameUUID);
     await addGameWebSocketsToRedis(redisClient, data.gameUUID, socket.id);
-    await addGameJWTsToRedis(redisClient, data.gameUUID, data.token);
+    await setStatusById(user.id, "IN_GAME", postgresConfig).catch(() => {});
 
-    return {UUID: data.gameUUID, Socket: socket.id, UserId: userFromJWT.id};
-}
-
-async function authenticateNewUser(io, data, socket, redisClient) {
-    let lobbyData = await getLobbyData(redisClient, data.gameUUID);
-    const userFromJWT = await extractAndVerifyJWT(data.token, redisClient);
-
-    if (!isActivePlayer(lobbyData, userFromJWT.id)) {
-        //only guests ws
-        await addGameWebSocketsGuestsToRedis(redisClient, data.gameUUID, socket.id);
-        return false
-    }
-
-    await setUserJWT_UUID_Cache(redisClient, data.token, data.gameUUID, socket.id, userFromJWT.id);
-    await incrementReadyPlayers(redisClient, data.gameUUID);
-
-    lobbyData = await getLobbyData(redisClient, data.gameUUID);
-
-    //add players ws
-    await addGameWebSocketsToRedis(redisClient, data.gameUUID, socket.id)
-
-    await updateUsersWSAtLobbyData(redisClient, lobbyData, userFromJWT, socket.id, data.gameUUID);
-
-    await setStatusById(userFromJWT.id, "IN_GAME", postgresConfig)
-
-    return {UUID: data.gameUUID, Socket: socket.id, UserId: userFromJWT.id};
+    return {UUID: data.gameUUID, Socket: socket.id, UserId: user.id};
 }
 
 module.exports = {

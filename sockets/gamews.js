@@ -10,7 +10,7 @@ const {
 } = require('../utils/getGameData');
 const {setStatusById} = require('../utils/getPostgresqlUserData');
 const {postgresConfig} = require('../config/config');
-const {emitSystemMessage, extractAndVerifyJWT} = require('../utils/getLobbyData');
+const {emitSystemMessage} = require('../utils/getLobbyData');
 const {performBotActions} = require('../gameLogic/pseudoRandomBotLogic');
 const {handleUserAuthentication} = require('../utils/userAuth');
 const {endGame} = require('../utils/endGameHandler');
@@ -18,7 +18,7 @@ const {validateMove} = require('../gameLogic/validateMove');
 const {withGameLock} = require('../utils/gameLock');
 const {recordEvent, playerRef} = require('../utils/gameEvents');
 const {idleGameTimeoutMs} = require('../config/config');
-const {tokenOf, reply} = require('../utils/socketAuth');
+const {socketUser, reply} = require('../utils/socketAuth');
 const {observeTurn, recordError} = require('../utils/metrics');
 
 async function setupRabbitMQ(channel) {
@@ -197,7 +197,7 @@ function joinServer(io, socket, redisClient, channel) {
     socket.on('join', async (data = {}, ack) => {
         if (!data.gameUUID) return reply(ack, {ok: false, error: 'gameUUID is required'});
         const uuid = data.gameUUID;
-        const token = tokenOf(socket, data);
+        const userId = socket.data?.userId;
         try {
             const result = await withGameLock(uuid, async () => {
                 if (!await redisClient.exists(`Game:${uuid}`)) throw new Error('Game not found');
@@ -212,7 +212,7 @@ function joinServer(io, socket, redisClient, channel) {
                     io.to(socket.id).emit('gameOver');
                     return {ok: true, actionId: pointer, gameOver: true};
                 }
-                const auth = token && await handleUserAuthentication(io, {...data, token}, socket, redisClient);
+                const auth = userId && await handleUserAuthentication(io, data, socket, redisClient);
                 if (!auth) await addGameWebSocketsGuestsToRedis(redisClient, uuid, socket.id);
                 let current = await getCurrentGamePlayer(redisClient, uuid);
                 const lobby = await getLobbyData(redisClient, uuid);
@@ -270,8 +270,7 @@ function disconnectServer(io, socket, redisClient) {
 function openedBubble(io, socket, redisClient, channel) {
     socket.on('sendOpenedBubble', async (data = {}, ack) => {
         const uuid = data.gameUUID;
-        const token = tokenOf(socket, data);
-        if (!uuid || !token || data.bubbleId === undefined || data.bubbleId === null) {
+        if (!uuid || data.bubbleId === undefined || data.bubbleId === null) {
             return reply(ack, {ok: false, reason: 'badRequest'});
         }
         try {
@@ -281,7 +280,8 @@ function openedBubble(io, socket, redisClient, channel) {
                 if (!await isActive(redisClient, uuid) || await getPaused(redisClient, uuid) ||
                     (await getUserPaused(redisClient, uuid)).paused || await isDebugGame(redisClient, uuid)) return refuse('notPlayable');
                 if (data.actionId !== undefined && data.actionId !== null && Number(data.actionId) !== pointer) return refuse('stale');
-                const auth = await handleUserAuthentication(io, {...data, token}, socket, redisClient);
+                if (!socket.data?.userId) return refuse('notAPlayer');
+                const auth = await handleUserAuthentication(io, data, socket, redisClient);
                 if (!auth) return refuse('notAPlayer');
                 const current = await getCurrentGamePlayer(redisClient, uuid);
                 if (!current || current.type === 'Bot' || Number(auth.UserId) !== current.id) return refuse('notYourTurn');
@@ -383,7 +383,8 @@ function chatMessage(io, socket, redisClient, channel) {
         try {
             // Read-only, so it does not take the game lock and is not delayed by bot turns.
             if (!await isActive(redisClient, data.gameUUID)) return reply(ack, {ok: false, reason: 'notPlayable'});
-            const user = await extractAndVerifyJWT(tokenOf(socket, data), redisClient);
+            const user = await socketUser(redisClient, socket);
+            if (!user) return reply(ack, {ok: false, reason: 'notAPlayer'});
             const lobby = await getLobbyData(redisClient, data.gameUUID);
             if (!isActivePlayer(lobby, user.id)) {
                 io.to(socket.id).emit('receiveMessage', {message: 'nobody hears you ;(', username: 'System'});
@@ -412,13 +413,12 @@ function ping(socket, io) {
 
 function userPause(io, socket, redisClient, channel) {
     socket.on('userPause', async (data = {}, ack) => {
-        const token = tokenOf(socket, data);
-        if (!data.gameUUID || !token) return reply(ack, {ok: false, reason: 'badRequest'});
+        if (!data.gameUUID || !socket.data?.userId) return reply(ack, {ok: false, reason: 'badRequest'});
         const uuid = data.gameUUID;
         try {
             const result = await withGameLock(uuid, async () => {
                 if (!await isActive(redisClient, uuid) || await isDebugGame(redisClient, uuid)) return {ok: false, reason: 'notPlayable'};
-                const auth = await handleUserAuthentication(io, {...data, token}, socket, redisClient);
+                const auth = await handleUserAuthentication(io, data, socket, redisClient);
                 if (!auth) return {ok: false, reason: 'notAPlayer'};
                 const paused = (await getUserPaused(redisClient, uuid)).paused;
                 const key = `Game:${uuid}`;
@@ -454,12 +454,11 @@ function userPause(io, socket, redisClient, channel) {
 function leaveGame(io, socket, redisClient, channel) {
     socket.on('leaveGame', async (data = {}, ack) => {
         const uuid = data.gameUUID;
-        const token = tokenOf(socket, data);
-        if (!uuid || !token) return reply(ack, {ok: false, reason: 'badRequest'});
+        if (!uuid || !socket.data?.userId) return reply(ack, {ok: false, reason: 'badRequest'});
         try {
             await withGameLock(uuid, async () => {
                 if (!await isActive(redisClient, uuid)) return;
-                const auth = await handleUserAuthentication(io, {...data, token}, socket, redisClient);
+                const auth = await handleUserAuthentication(io, data, socket, redisClient);
                 if (!auth) return;
                 const userId = Number(auth.UserId);
                 await recordEvent(redisClient, uuid, {type: 'leave', player: {type: 'Player', id: userId}});

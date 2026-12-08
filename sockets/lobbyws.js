@@ -5,7 +5,6 @@ const {setStatusById, getStatusById} = require("../utils/getPostgresqlUserData")
 const {randomUUID} = require('node:crypto');
 const {generateArea} = require('../gameLogic/areaGenerator')
 const {
-    extractAndVerifyJWT,
     emitSystemMessage,
     fetchLobbyDataAndPlayers,
     emitPlayerListToLobby,
@@ -15,7 +14,7 @@ const {
     getLobbyFromWsSocket,
     getLobbyUUID
 } = require("../utils/getLobbyData");
-const {tokenOf} = require("../utils/socketAuth");
+const {socketUser} = require("../utils/socketAuth");
 
 
 function join(io, socket, redisClient) {
@@ -31,7 +30,8 @@ function join(io, socket, redisClient) {
                 let lobbyData = await fetchLobbyDataAndPlayers(redisClient, lobbyId);
 
                 if (data.type === "Bot") {
-                    const admin = await extractAndVerifyJWT(tokenOf(socket, data), redisClient);
+                    const admin = await socketUser(redisClient, socket);
+                    if (!admin) throw new Error('Sign in to manage the lobby');
                     if (!lobbyData.players.some(player => player.id === admin.id && player.type === "Admin")) {
                         throw new Error("Only the lobby admin can add bots");
                     }
@@ -54,7 +54,8 @@ function join(io, socket, redisClient) {
                     throw new Error("Lobby is full");
                 }
 
-                let currentUser = await extractAndVerifyJWT(tokenOf(socket, data), redisClient);
+                let currentUser = await socketUser(redisClient, socket);
+                if (!currentUser) throw new Error('Sign in to join a lobby');
 
                 if (!currentUser.id) {
                     throw new Error("Not able to parse user-id");
@@ -147,7 +148,8 @@ function disconnectLobby(io, socket, redisClient) {
 function generateGame(io, socket, redisClient) {
     socket.on('generateGame', async (data = {}) => {
         try {
-            let currentUser = await extractAndVerifyJWT(tokenOf(socket, data), redisClient);
+            let currentUser = await socketUser(redisClient, socket);
+                if (!currentUser) throw new Error('Sign in to join a lobby');
             let lobbyId = await getLobbyFromWsSocket(socket.id, redisClient);
 
             if (lobbyId == null) {

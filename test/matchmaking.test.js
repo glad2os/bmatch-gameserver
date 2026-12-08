@@ -42,14 +42,18 @@ function environment() {
         await redis.set(`gameserver:user:${id}`, JSON.stringify({id, username: `player${id}`, mmr}));
         return sign({}, JWTToken, {subject: String(id), expiresIn: '1h'});
     }
-    return {redis, io, socket, user, events, values};
+    async function authenticate(socket, id) {
+        socket.data = {userId: String(id), user: JSON.parse(await redis.get(`gameserver:user:${id}`))};
+        return socket;
+    }
+    return {redis, io, socket, user, authenticate, events, values};
 }
 
 test('four queued players in one band are put into a game together', async () => {
     const e = environment();
     const sockets = [];
     for (let id = 1; id <= 4; id++) {
-        const socket = e.socket(`ws${id}`);
+        const socket = await e.authenticate(e.socket(`ws${id}`), id);
         e.io.sockets.sockets.set(`ws${id}`, socket);
         findGame(e.io, socket, e.redis);
         await socket.handlers.findGame({token: await e.user(id)});
@@ -68,7 +72,7 @@ test('four queued players in one band are put into a game together', async () =>
 
 test('a long-waiting player gets a table filled with bots', async () => {
     const e = environment();
-    const socket = e.socket('ws1');
+    const socket = await e.authenticate(e.socket('ws1'), 1);
     e.io.sockets.sockets.set('ws1', socket);
     findGame(e.io, socket, e.redis);
     await socket.handlers.findGame({token: await e.user(1)});
@@ -87,8 +91,8 @@ test('a long-waiting player gets a table filled with bots', async () => {
 
 test('bands further apart than the window wait for a better match', async () => {
     const e = environment();
-    const first = e.socket('ws1');
-    const far = e.socket('ws2');
+    const first = await e.authenticate(e.socket('ws1'), 1);
+    const far = await e.authenticate(e.socket('ws2'), 2);
     findGame(e.io, first, e.redis);
     findGame(e.io, far, e.redis);
     await first.handlers.findGame({token: await e.user(1, 1000)});
