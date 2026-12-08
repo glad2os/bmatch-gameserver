@@ -7,7 +7,7 @@ const { joinLobby, disconnectLobby, generateGame } = require("./../sockets/lobby
 const http = require("http");
 const useTLS = process.env.USE_TLS === 'true';
 
-function startLobbyServer(app, options, redisClient) {
+function startLobbyServer(app, options, redisClient, adapter) {
     const server = useTLS
         ? https.createServer(options, app)
         : http.createServer(app);
@@ -20,6 +20,8 @@ function startLobbyServer(app, options, redisClient) {
             methods: ["GET", "POST"]
         }
     });
+
+    if (adapter) io.adapter(adapter);
 
     // The JWT comes once, with the handshake; handlers read it from socket.data.
     io.use(socketAuth);
@@ -34,6 +36,7 @@ function startLobbyServer(app, options, redisClient) {
     server.listen(8004, () => {
         console.log("Lobby Socket.IO server is running on 8004");
     });
+    return {server, io};
 }
 
 module.exports = { startLobbyServer };

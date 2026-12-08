@@ -7,7 +7,9 @@ const {redisConfig, rabbitMQConfig, postgresConfig, corsOrigins} = require("./co
 const {ensureReplayTable} = require("./utils/replayStore");
 const {startLobbyServer} = require('./servers/lobbyServer');
 const {startGameServer} = require('./servers/gameServer');
+const {configureGameLock, whenGameLocksIdle} = require('./utils/gameLock');
 const {connect} = require("amqplib");
+const {createAdapter} = require('@socket.io/redis-adapter');
 
 const app = express();
 
@@ -23,24 +25,72 @@ if (useTLS) {
 }
 
 let redisClient;
+let adapterPub;
+let adapterSub;
+let rabbitMQConnection;
+let rabbitMQChannel;
+const socketServers = [];
+let shuttingDown = false;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms).unref());
 
 const initializeServices = async () => {
     redisClient = redis.createClient({
         url: `redis://${redisConfig.host}:${redisConfig.port}/`,
+        // The client reconnects on its own; the cap keeps retries from flooding the log.
+        reconnectStrategy: retries => Math.min(100 * retries, 3000),
     });
 
     redisClient.on('error', err => console.log('Redis Client Error', err));
     await redisClient.connect();
+    configureGameLock(redisClient);
+
+    // Socket.IO broadcasts go through Redis so a room can span replicas. Separate prefixes keep
+    // the lobby and game servers from receiving each other's packets.
+    adapterPub = redisClient.duplicate();
+    adapterSub = redisClient.duplicate();
+    adapterPub.on('error', err => console.log('Socket adapter pub error', err));
+    adapterSub.on('error', err => console.log('Socket adapter sub error', err));
+    await Promise.all([adapterPub.connect(), adapterSub.connect()]);
+    const lobbyAdapter = createAdapter(adapterPub, adapterSub, {key: 'bmatch-lobby'});
+    const gameAdapter = createAdapter(adapterPub, adapterSub, {key: 'bmatch-game'});
 
     await ensureReplayTable(postgresConfig);
 
-    const rabbitMQConnection  = await connect(`amqp://${rabbitMQConfig.user}:${rabbitMQConfig.pass}@${rabbitMQConfig.host}:${rabbitMQConfig.port}`);
-    const rabbitMQChannel  = await rabbitMQConnection.createChannel();
+    rabbitMQConnection = await connect(`amqp://${rabbitMQConfig.user}:${rabbitMQConfig.pass}@${rabbitMQConfig.host}:${rabbitMQConfig.port}`);
+    rabbitMQChannel = await rabbitMQConnection.createChannel();
     console.log(`Connected to RabbitMQ at ${rabbitMQConfig.host}:${rabbitMQConfig.port}`)
 
-    startLobbyServer(app, options, redisClient);
-    await startGameServer(app, options, redisClient, rabbitMQChannel);
+    // Turn timers and follow-up tasks live in RabbitMQ; without it a replica is useless.
+    // Exit so the orchestrator gives us a fresh process instead of a silent half-service.
+    rabbitMQConnection.on('error', err => console.error('RabbitMQ connection error:', err));
+    rabbitMQConnection.on('close', () => {
+        if (shuttingDown) return;
+        console.error('RabbitMQ connection closed');
+        process.exit(1);
+    });
+
+    socketServers.push(startLobbyServer(app, options, redisClient, lobbyAdapter));
+    socketServers.push(await startGameServer(app, options, redisClient, rabbitMQChannel, gameAdapter));
 }
+
+const shutdown = async signal => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`${signal} received, shutting down`);
+
+    // Stop accepting connections, give in-flight locked actions a moment to finish.
+    await Promise.allSettled(socketServers.map(({io}) => new Promise(resolve => io.close(resolve))));
+    await Promise.race([whenGameLocksIdle(), sleep(10_000)]);
+
+    await new Promise(resolve => rabbitMQConnection ? rabbitMQConnection.close(resolve) : resolve()).catch(console.error);
+    await Promise.allSettled([adapterPub?.quit(), adapterSub?.quit(), redisClient?.quit()]
+        .filter(Boolean));
+    process.exit(0);
+};
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 initializeServices().catch(err => {
     console.error("Failed to initialize services:", err);
@@ -55,6 +105,7 @@ app.use(cors({
 }));
 
 app.get('/health', (req, res) => {
+    if (shuttingDown) return res.status(503).send("Server is shutting down");
     res.send("Server is running");
 });
 

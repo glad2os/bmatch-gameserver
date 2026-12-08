@@ -25,6 +25,15 @@ async function setupRabbitMQ(channel) {
     });
     await channel.assertQueue('game_timer_fired', {durable: true});
     await channel.bindQueue('game_timer_fired', 'game_timer_delayed', 'fire');
+    // Delayed follow-up work (closing a miss, retrying an occupied bot lease). Any replica may
+    // pick it up, so a replica restart does not lose the action.
+    await channel.assertQueue('game_task_fired', {durable: true});
+    await channel.bindQueue('game_task_fired', 'game_timer_delayed', 'task');
+}
+
+function scheduleTask(channel, payload, delayMs) {
+    return channel.publish('game_timer_delayed', 'task', Buffer.from(JSON.stringify(payload)),
+        {headers: {'x-delay': delayMs}, persistent: true});
 }
 
 async function isActive(redisClient, uuid) {
@@ -52,13 +61,8 @@ async function continueTurn(io, redisClient, channel, uuid) {
         const key = botRunningKey(uuid);
         if (!await redisClient.set(key, '1', {NX: true, EX: 120})) {
             const ttl = await redisClient.ttl(key);
-            setTimeout(() => withGameLock(uuid, async () => {
-                const current = await getCurrentGamePlayer(redisClient, uuid);
-                if (await isActive(redisClient, uuid) && current &&
-                    (current.type === 'Bot' || await isDebugGame(redisClient, uuid))) {
-                    await continueTurn(io, redisClient, channel, uuid);
-                }
-            }).catch(console.error), Math.max(1, ttl + 1) * 1000).unref();
+            await scheduleTask(channel, {gameUUID: uuid, type: 'resumeBot'},
+                Math.max(1, ttl + 1) * 1000);
             return;
         }
         await cancelTimer(redisClient, channel, uuid);
@@ -89,6 +93,46 @@ async function runBotTurns(io, redisClient, channel, uuid) {
         if (failed) return;
         await continueTurn(io, redisClient, channel, uuid);
     }).catch(error => console.error('Failed to finish bot turn:', error));
+}
+
+async function listenForTaskMessages(io, redisClient, channel) {
+    await channel.consume('game_task_fired', async message => {
+        if (!message) return;
+        channel.ack(message);
+
+        let task;
+        try {
+            task = JSON.parse(message.content.toString());
+        } catch {
+            return;
+        }
+
+        try {
+            await withGameLock(task.gameUUID, async () => {
+                if (!task.gameUUID || !await isActive(redisClient, task.gameUUID)) return;
+
+                if (task.type === 'closeBubbles') {
+                    // A newer action means another task (or a local retry) already closed the pair.
+                    if (await getActionPointer(redisClient, task.gameUUID) !== task.actionId) return;
+                    await emitCloseBubbles(io, task.gameUUID, task.bubbles[0], task.bubbles[1]);
+                    await setPaused(redisClient, task.gameUUID, 'false');
+                    if (!(await getUserPaused(redisClient, task.gameUUID)).paused) {
+                        await continueTurn(io, redisClient, channel, task.gameUUID);
+                    }
+                    return;
+                }
+
+                if (task.type === 'resumeBot') {
+                    const current = await getCurrentGamePlayer(redisClient, task.gameUUID);
+                    if (current && (current.type === 'Bot' || await isDebugGame(redisClient, task.gameUUID))) {
+                        await continueTurn(io, redisClient, channel, task.gameUUID);
+                    }
+                }
+            });
+        } catch (error) {
+            console.error('Game task failed:', error);
+        }
+    });
 }
 
 async function listenForExpiredMessages(io, redisClient, channel) {
@@ -272,14 +316,10 @@ function openedBubble(io, socket, redisClient, channel) {
                     io.to(uuid).emit('currentPlayer', next);
                     io.to(uuid).emit('timeRequested', 0);
                     // Closing a missed pair is also a state mutation and must use the same lock.
-                    setTimeout(() => withGameLock(uuid, async () => {
-                        if (!await isActive(redisClient, uuid)) return;
-                        await emitCloseBubbles(io, uuid, Number(lastAction.requestedBubbles.bubbleId), bubbleId);
-                        await setPaused(redisClient, uuid, 'false');
-                        if (!(await getUserPaused(redisClient, uuid)).paused) {
-                            await continueTurn(io, redisClient, channel, uuid);
-                        }
-                    }).catch(error => console.error('Failed to close missed bubbles:', error)), 2000).unref();
+                    await scheduleTask(channel, {
+                        gameUUID: uuid, type: 'closeBubbles', actionId: pointer + 1,
+                        bubbles: [Number(lastAction.requestedBubbles.bubbleId), bubbleId]
+                    }, 2000);
                 }
                 emitGameAction(io, uuid, action, lastAction.openBubbles.length);
                 await finishIfComplete(io, redisClient, channel, uuid);
@@ -464,4 +504,4 @@ function leaveGame(io, socket, redisClient, channel) {
     });
 }
 
-module.exports = {joinServer, disconnectServer, openedBubble, chatMessage, ping, userPause, leaveGame, listenForExpiredMessages, setupRabbitMQ};
+module.exports = {joinServer, disconnectServer, openedBubble, chatMessage, ping, userPause, leaveGame, listenForExpiredMessages, listenForTaskMessages, setupRabbitMQ};

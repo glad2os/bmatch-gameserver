@@ -5,12 +5,12 @@ const {socketAuth} = require('../utils/socketAuth');
 const {rateLimit} = require('../utils/rateLimit');
 const {corsOrigins} = require('../config/config');
 const {joinServer, disconnectServer, openedBubble, chatMessage, ping, initExpirationSubscriber, userPause, leaveGame,
-    setupRabbitMQ, listenForExpiredMessages
+    setupRabbitMQ, listenForExpiredMessages, listenForTaskMessages
 } = require("../sockets/gamews");
 
 const useTLS = process.env.USE_TLS === 'true';
 
-async function startGameServer(app, options, redisClient, rabbitMQChannel) {
+async function startGameServer(app, options, redisClient, rabbitMQChannel, adapter) {
 
     const server = useTLS
         ? https.createServer(options, app)
@@ -24,6 +24,8 @@ async function startGameServer(app, options, redisClient, rabbitMQChannel) {
             methods: ["GET", "POST"]
         }
     });
+
+    if (adapter) io.adapter(adapter);
 
     // The JWT comes once, with the handshake; handlers read it from socket.data.
     io.use(socketAuth);
@@ -41,10 +43,12 @@ async function startGameServer(app, options, redisClient, rabbitMQChannel) {
 
     await setupRabbitMQ(rabbitMQChannel);
     await listenForExpiredMessages(io, redisClient, rabbitMQChannel);
+    await listenForTaskMessages(io, redisClient, rabbitMQChannel);
 
     server.listen(8005, () => {
         console.log("Game Socket.IO server is running on 8005");
     });
+    return {server, io};
 }
 
 module.exports = { startGameServer };
