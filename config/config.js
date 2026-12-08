@@ -42,6 +42,15 @@ const corsOrigins = parseCorsOrigins(env.CORS_ORIGINS
 // A game with no human move for this long is treated as abandoned and ended on the next turn timeout.
 const idleGameTimeoutMs = Number(env.GAME_IDLE_TIMEOUT_SECONDS || 300) * 1000;
 
+// Quick-play bands: start narrow and widen while a player waits; after botFillMs bots complete
+// a table so nobody waits forever.
+const matchmaking = {
+    windowBase: Number(env.MATCH_WINDOW_BASE || 100),
+    windowGrowthPerSecond: Number(env.MATCH_WINDOW_GROWTH || 50),
+    botFillMs: Number(env.MATCH_BOT_FILL_SECONDS || 30) * 1000,
+    intervalMs: 2000
+};
+
 const postgresConfig = {
     host: env.POSTGRES_HOST || 'localhost',
     port: Number(env.POSTGRES_PORT || 5432),
@@ -68,6 +77,7 @@ module.exports = {
     rabbitMQConfig,
     JWTToken,
     idleGameTimeoutMs,
+    matchmaking,
     validateProductionSecrets,
     parseCorsOrigins,
     corsOrigins,

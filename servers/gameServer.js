@@ -4,6 +4,7 @@ const http = require('http');
 const { Server } = require("socket.io");
 const {socketAuth} = require('../utils/socketAuth');
 const {rateLimit} = require('../utils/rateLimit');
+const {findGame, startMatchmaking} = require('../sockets/matchmaking');
 const {corsOrigins} = require('../config/config');
 const {joinServer, disconnectServer, openedBubble, chatMessage, ping, initExpirationSubscriber, userPause, leaveGame,
     setupRabbitMQ, listenForExpiredMessages, listenForTaskMessages
@@ -40,11 +41,13 @@ async function startGameServer(app, options, redisClient, rabbitMQChannel, adapt
         ping(socket, io);
         userPause(io, socket, redisClient, rabbitMQChannel);
         leaveGame(io, socket, redisClient, rabbitMQChannel);
+        findGame(io, socket, redisClient);
     });
 
     await setupRabbitMQ(rabbitMQChannel);
     await listenForExpiredMessages(io, redisClient, rabbitMQChannel);
     await listenForTaskMessages(io, redisClient, rabbitMQChannel);
+    startMatchmaking(io, redisClient);
 
     server.listen(8005, () => {
         logger.info("Game Socket.IO server is running on 8005");
