@@ -1,5 +1,6 @@
 const logger = require('./utils/logger');
 const express = require('express');
+const http = require('http');
 const redis = require('redis');
 const cors = require("cors");
 const fs = require('fs');
@@ -14,6 +15,16 @@ const {connect} = require("amqplib");
 const {createAdapter} = require('@socket.io/redis-adapter');
 
 const app = express();
+
+// Metrics have their own port and are not published by Compose or ingress.
+const metricsServer = http.createServer(async (req, res) => {
+    if (req.url !== '/metrics') {
+        res.writeHead(404).end();
+        return;
+    }
+    res.writeHead(200, {'Content-Type': registry.contentType});
+    res.end(await registry.metrics());
+});
 
 const useTLS = process.env.USE_TLS === 'true';
 
@@ -91,6 +102,7 @@ const shutdown = async signal => {
     await Promise.race([whenGameLocksIdle(), sleep(10_000)]);
 
     await new Promise(resolve => rabbitMQConnection ? rabbitMQConnection.close(resolve) : resolve()).catch(logger.error);
+    await new Promise(resolve => metricsServer.close(resolve));
     await Promise.allSettled([adapterPub?.quit(), adapterSub?.quit(), redisClient?.quit()]
         .filter(Boolean));
     process.exit(0);
@@ -98,6 +110,10 @@ const shutdown = async signal => {
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
+
+metricsServer.listen(Number(process.env.METRICS_PORT || 9100), '0.0.0.0', () => {
+    logger.info(`Metrics server is running on ${process.env.METRICS_PORT || 9100}`);
+});
 
 initializeServices().catch(err => {
     logger.error({err}, "Failed to initialize services:");
@@ -111,11 +127,6 @@ app.use(cors({
     origin: corsOrigins,
     credentials: true
 }));
-
-app.get('/metrics', async (req, res) => {
-    res.set('Content-Type', registry.contentType);
-    res.send(await registry.metrics());
-});
 
 app.get('/health', (req, res) => {
     if (shuttingDown) return res.status(503).send("Server is shutting down");
