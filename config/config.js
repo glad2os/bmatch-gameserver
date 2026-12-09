@@ -42,6 +42,9 @@ const corsOrigins = parseCorsOrigins(env.CORS_ORIGINS
 // A game with no human move for this long is treated as abandoned and ended on the next turn timeout.
 const idleGameTimeoutMs = Number(env.GAME_IDLE_TIMEOUT_SECONDS || 300) * 1000;
 
+// Consecutive turn timeouts of one player after which a bot takes the seat (the player may return).
+const turnTimeoutsBeforeBot = Math.max(1, Number(env.TURN_TIMEOUTS_BEFORE_BOT || 2));
+
 // Quick-play bands: start narrow and widen while a player waits; after botFillMs bots complete
 // a table so nobody waits forever.
 const matchmaking = {
@@ -77,6 +80,7 @@ module.exports = {
     rabbitMQConfig,
     JWTToken,
     idleGameTimeoutMs,
+    turnTimeoutsBeforeBot,
     matchmaking,
     validateProductionSecrets,
     parseCorsOrigins,

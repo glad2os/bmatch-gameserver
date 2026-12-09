@@ -1,8 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {sign} = require('jsonwebtoken');
+const {Pool} = require('pg');
 const {JWTToken, matchmaking} = require('../config/config');
 const {findGame, matchOnce} = require('../sockets/matchmaking');
+
+// The tests must not need a running Postgres; status writes go through the same pool.
+Pool.prototype.query = async () => ({rows: [{status: 'REGISTERED'}]});
 
 function environment() {
     const values = new Map();
@@ -102,4 +106,31 @@ test('bands further apart than the window wait for a better match', async () => 
 
     assert.equal(e.events.filter(event => event.name === 'matchFound').length, 0);
     assert.equal(await e.redis.get('UserGame:1'), null);
+});
+
+test('cancelFind leaves the queue without disconnecting', async () => {
+    const e = environment();
+    const socket = await e.authenticate(e.socket('ws1'), 1);
+    findGame(e.io, socket, e.redis);
+    await socket.handlers.findGame({token: await e.user(1)});
+    assert.deepEqual(await e.redis.zRange('Matchmaking'), ['1']);
+
+    const answer = await new Promise(resolve => socket.handlers.cancelFind({}, resolve));
+    assert.deepEqual(answer, {ok: true});
+    assert.deepEqual(await e.redis.zRange('Matchmaking'), []);
+    assert.equal(await e.redis.hGet('Matchmaking:1', 'socket'), null);
+    assert.ok(e.events.some(event => event.name === 'matchCancelled' && event.target === 'ws1'));
+});
+
+test('quick play is refused while the player sits in a normal lobby', async () => {
+    const e = environment();
+    const socket = await e.authenticate(e.socket('ws1'), 1);
+    await e.redis.hSet('Socket:ws1', {lobbyID: 'player1#1000-3000'});
+    findGame(e.io, socket, e.redis);
+
+    await socket.handlers.findGame({token: await e.user(1)});
+
+    assert.deepEqual(await e.redis.zRange('Matchmaking'), []);
+    const message = JSON.parse(e.events.find(event => event.name === 'systemMessage').value);
+    assert.equal(message.message, 'Leave the lobby before quick play');
 });

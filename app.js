@@ -40,6 +40,7 @@ if (useTLS) {
 let redisClient;
 let adapterPub;
 let adapterSub;
+let eventsSub;
 let rabbitMQConnection;
 let rabbitMQChannel;
 const socketServers = [];
@@ -64,7 +65,9 @@ const initializeServices = async () => {
     adapterSub = redisClient.duplicate();
     adapterPub.on('error', err => logger.error({err}, 'Socket adapter pub error'));
     adapterSub.on('error', err => logger.error({err}, 'Socket adapter sub error'));
-    await Promise.all([adapterPub.connect(), adapterSub.connect()]);
+    eventsSub = redisClient.duplicate();
+    eventsSub.on('error', err => logger.error({err}, 'Session event subscriber error'));
+    await Promise.all([adapterPub.connect(), adapterSub.connect(), eventsSub.connect()]);
     const lobbyAdapter = createAdapter(adapterPub, adapterSub, {key: 'bmatch-lobby'});
     const gameAdapter = createAdapter(adapterPub, adapterSub, {key: 'bmatch-game'});
 
@@ -90,6 +93,21 @@ const initializeServices = async () => {
     const game = await startGameServer(app, options, redisClient, rabbitMQChannel, gameAdapter);
     trackConnections(game.io, 'game');
     socketServers.push(game);
+
+    // The gateway shares no session store with us: a ban, logout or password change arrives as a
+    // pub/sub message. Every replica closes its own sockets for that user (Redis-adapter broadcasts
+    // game state, not the closing itself).
+    await eventsSub.subscribe('user.events', message => {
+        let event;
+        try {
+            event = JSON.parse(message);
+        } catch {
+            return;
+        }
+        if (event?.userId == null) return;
+        for (const {io} of socketServers) io.in(`user:${event.userId}`).disconnectSockets(true);
+        logger.info({type: event.type, userId: event.userId}, 'Closed sockets for an invalidated session');
+    });
 }
 
 const shutdown = async signal => {
@@ -103,7 +121,7 @@ const shutdown = async signal => {
 
     await new Promise(resolve => rabbitMQConnection ? rabbitMQConnection.close(resolve) : resolve()).catch(logger.error);
     await new Promise(resolve => metricsServer.close(resolve));
-    await Promise.allSettled([adapterPub?.quit(), adapterSub?.quit(), redisClient?.quit()]
+    await Promise.allSettled([adapterPub?.quit(), adapterSub?.quit(), eventsSub?.quit(), redisClient?.quit()]
         .filter(Boolean));
     process.exit(0);
 };

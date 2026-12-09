@@ -15,10 +15,15 @@ const entryKey = id => `Matchmaking:${id}`;
 function findGame(io, socket, redisClient) {
     socket.on('findGame', async (data = {}) => {
         try {
-            const user = await socketUser(redisClient, socket);
+            const user = await socketUser(redisClient, socket, {refresh: true});
             if (!user) throw new Error('Sign in to play');
+            if (user.locked) throw new Error('Account is banned');
             const active = await redisClient.get(`UserGame:${user.id}`);
             if (active) return socket.emit('activeGame', {uuid: active});
+            // Quick play and a normal lobby both own a seat; one player must not end up in two games.
+            if (await redisClient.hGet(`Socket:${socket.id}`, 'lobbyID')) {
+                throw new Error('Leave the lobby before quick play');
+            }
 
             await redisClient.zAdd(QUEUE, {score: Number(user.mmr) || 0, value: String(user.id)});
             await redisClient.hSet(entryKey(user.id), {
@@ -31,16 +36,38 @@ function findGame(io, socket, redisClient) {
         }
     });
 
+    // Leaving the search without closing the tab. The queue entry is keyed by user, so it is
+    // removed even when the socket has already been replaced by a reconnect.
+    socket.on('cancelFind', async (data = {}, ack) => {
+        const userId = socket.data?.userId;
+        if (!userId) {
+            if (typeof ack === 'function') ack({ok: false, reason: 'notAPlayer'});
+            return;
+        }
+        try {
+            await withGameLock('matchmaking', () => removeUser(redisClient, userId));
+            io.to(socket.id).emit('matchCancelled');
+            if (typeof ack === 'function') ack({ok: true});
+        } catch (error) {
+            emitSystemMessage(io, socket, error.message);
+            if (typeof ack === 'function') ack({ok: false, reason: 'error'});
+        }
+    });
+
     socket.on('disconnect', () => remove(redisClient, socket.id).catch(error =>
         logger.error({err: error}, 'Failed to remove socket from matchmaking:')));
+}
+
+async function removeUser(redisClient, userId) {
+    await redisClient.zRem(QUEUE, String(userId));
+    await redisClient.del(entryKey(userId));
 }
 
 async function remove(redisClient, socketId) {
     const pending = await redisClient.zRange(QUEUE, 0, -1);
     for (const id of pending) {
         if (await redisClient.hGet(entryKey(id), 'socket') === socketId) {
-            await redisClient.zRem(QUEUE, id);
-            await redisClient.del(entryKey(id));
+            await removeUser(redisClient, id);
         }
     }
 }

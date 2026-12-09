@@ -7,8 +7,9 @@ test('cache stores only safe profile fields under its own key with one-hour expi
     let calls = 0;
     Pool.prototype.query = async (sql, args) => {
         calls++;
-        assert.equal(sql, 'SELECT id, username, mmr FROM users WHERE id = $1');
-        return {rows: args[0] === 1 ? [{id: 1, username: 'user', mmr: 2000, password: 'must-not-be-cached'}] : []};
+        assert.equal(sql, 'SELECT id, username, mmr, is_account_non_locked, email_verified FROM users WHERE id = $1');
+        return {rows: args[0] === 1 ? [{id: 1, username: 'user', mmr: 2000, is_account_non_locked: true,
+            email_verified: true, password: 'must-not-be-cached'}] : []};
     };
     const redis = {
         get: async key => saved.get(key),
@@ -18,8 +19,9 @@ test('cache stores only safe profile fields under its own key with one-hour expi
             saved.set(key, value);
         }
     };
-    assert.deepEqual(await getCachedUserProfile(redis, 1), {id: 1, username: 'user', mmr: 2000});
-    assert.deepEqual(await getCachedUserProfile(redis, 1), {id: 1, username: 'user', mmr: 2000});
+    const profile = {id: 1, username: 'user', mmr: 2000, locked: false, emailVerified: true};
+    assert.deepEqual(await getCachedUserProfile(redis, 1), profile);
+    assert.deepEqual(await getCachedUserProfile(redis, 1), profile);
     assert.equal(calls, 1);
     assert.equal(saved.get('gameserver:user:1').includes('password'), false);
     await assert.rejects(getCachedUserProfile(redis, 2), /User not found/);

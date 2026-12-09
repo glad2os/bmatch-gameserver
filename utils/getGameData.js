@@ -16,11 +16,16 @@ async function getGamePlayers(redisClient, gameUUID) {
     }
 
     // Players who left keep their seat (and colour on clients). While other people still play, a bot
-    // takes the seat (LobbyData.bots entry with seatOf); otherwise turns skip it.
+    // takes the seat (LobbyData.bots entry with seatOf); otherwise turns skip it. A bot that replaced
+    // a player after repeated timeouts also covers the seat, but the player may still reconnect.
     const leftPlayers = gameData.leftPlayers || [];
     const substitutes = new Map(gameData.bots.filter(bot => bot.seatOf != null).map(bot => [bot.seatOf, bot]));
+    const coveredSeats = new Set([
+        ...leftPlayers,
+        ...gameData.bots.filter(bot => bot.seatOf != null && bot.reason === 'timeout').map(bot => bot.seatOf)
+    ]);
     for (let id of gameData.players) {
-        if (leftPlayers.includes(id) && substitutes.has(id)) {
+        if (coveredSeats.has(id) && substitutes.has(id)) {
             const bot = substitutes.get(id);
             gamePlayers.push({...bot, findProgress: findProgress(bot.lastSuccessfulAttempt)});
             continue;
@@ -28,10 +33,13 @@ async function getGamePlayers(redisClient, gameUUID) {
         let userFromRedisByUserId = await getUserFromRedisByUserId(redisClient, id);
 
         const {
-            id: userId, username, mmr,
+            id: userId, username, mmr, emailVerified,
         } = userFromRedisByUserId;
 
-        const transformedUser = {id: userId, username, mmr, type: "Player", left: leftPlayers.includes(userId)};
+        const transformedUser = {
+            id: userId, username, mmr, type: "Player", emailVerified: emailVerified !== false,
+            left: leftPlayers.includes(userId)
+        };
         gamePlayers.push(transformedUser);
     }
 
@@ -54,7 +62,9 @@ function arePlayersReady(lobbyData) {
     if (!lobbyData) return false;
     const connected = new Set((lobbyData.userWS || []).map(user => user.id));
     const left = new Set(lobbyData.leftPlayers || []);
-    return (lobbyData.players || []).every(id => connected.has(id) || left.has(id));
+    const timeoutSeats = new Set((lobbyData.bots || [])
+        .filter(bot => bot.seatOf != null && bot.reason === 'timeout').map(bot => bot.seatOf));
+    return (lobbyData.players || []).every(id => connected.has(id) || left.has(id) || timeoutSeats.has(id));
 }
 
 

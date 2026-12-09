@@ -26,6 +26,9 @@ async function socketAuth(socket, next, redisClient) {
     if (redisClient) {
         try {
             socket.data.user = await getCachedUserProfile(redisClient, userId);
+            // A ban closes new handshakes too; the client shows an auth error instead of looping
+            // through refresh (only 'unauthorized' triggers a refresh).
+            if (socket.data.user.locked) return next(new Error('banned'));
         } catch {
             return next(new Error('unauthorized'));
         }
@@ -46,9 +49,11 @@ function tokenFromCookieHeader(header) {
 }
 
 // The profile behind the handshake, fetched lazily for tests and for sockets created before the
-// middleware had Redis. Handlers must use this instead of verifying a token again.
-async function socketUser(redisClient, socket) {
-    if (socket.data?.user) return socket.data.user;
+// middleware had Redis. Handlers must use this instead of verifying a token again. refresh=true
+// re-reads the shared cache, so a ban (which evicts it) is seen on the next join even when the
+// socket authenticated before it.
+async function socketUser(redisClient, socket, {refresh = false} = {}) {
+    if (!refresh && socket.data?.user) return socket.data.user;
     if (!socket.data?.userId) return null;
     socket.data.user = await getCachedUserProfile(redisClient, socket.data.userId);
     return socket.data.user;

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const {sign} = require('jsonwebtoken');
 const {Pool} = require('pg');
 const {JWTToken, idleGameTimeoutMs} = require('../config/config');
-const {joinLobby, generateGame} = require('../sockets/lobbyws');
+const {joinLobby, createLobby, generateGame} = require('../sockets/lobbyws');
 const {openedBubble, userPause, joinServer, disconnectServer, listenForExpiredMessages, chatMessage, leaveGame} = require('../sockets/gamews');
 const {withGameLock} = require('../utils/gameLock');
 const {setTimer, getRemainingTime} = require('../utils/getGameData');
@@ -90,14 +90,17 @@ test('four simultaneous human joins persist; fifth and unauthorized bot are reje
         const token = await e.user(id);
         const socket = await e.authenticate(e.socket(`ws${id}`), id);
         joinLobby(e.io, socket, e.redis);
+        createLobby(e.io, socket, e.redis);
         generateGame(e.io, socket, e.redis);
         clients.push({socket, token});
     }
-    await Promise.all(clients.slice(0, 4).map(({socket, token}) => socket.handlers.join({lobbyID: 'player1#1000-3000', token})));
-    assert.equal(JSON.parse(await e.redis.hGet('Lobby:player1#1000-3000', 'Players')).length, 4);
-    await clients[4].socket.handlers.join({lobbyID: 'player1#1000-3000', token: clients[4].token});
+    const created = await new Promise(resolve => clients[0].socket.handlers.createLobby({}, resolve));
+    const lobbyID = created.lobbyID;
+    await Promise.all(clients.slice(1, 4).map(({socket, token}) => socket.handlers.join({lobbyID, token})));
+    assert.equal(JSON.parse(await e.redis.hGet(`Lobby:${lobbyID}`, 'Players')).length, 4);
+    await clients[4].socket.handlers.join({lobbyID, token: clients[4].token});
     assert.equal(JSON.parse(e.events.at(-1).value).message, 'Lobby is full');
-    await clients[1].socket.handlers.join({lobbyID: 'player1#1000-3000', token: clients[1].token, type: 'Bot'});
+    await clients[1].socket.handlers.join({lobbyID, token: clients[1].token, type: 'Bot'});
     assert.match(JSON.parse(e.events.at(-1).value).message, /Only the lobby admin/);
     await clients[1].socket.handlers.generateGame({token: clients[1].token});
     assert.match(JSON.parse(e.events.at(-1).value).message, /Only the lobby admin/);
@@ -106,6 +109,50 @@ test('four simultaneous human joins persist; fifth and unauthorized bot are reje
     assert.ok(uuid);
     assert.equal(await e.redis.get('UserGame:4'), uuid);
     assert.equal(e.ttls.get(`Game:${uuid}`), 21600);
+});
+
+test('the server generates a random lobby id and keeps the admin by user id', async () => {
+    const e = environment();
+    await e.user(1); await e.user(2);
+    const owner = await e.authenticate(e.socket('ws1'), 1);
+    createLobby(e.io, owner, e.redis);
+    const created = await new Promise(resolve => owner.handlers.createLobby({}, resolve));
+    assert.equal(created.ok, true);
+    assert.match(created.lobbyID, /^[A-Z2-7]{10}$/);
+    assert.equal(await e.redis.hGet(`Lobby:${created.lobbyID}`, 'Admin'), '1');
+    assert.equal(await e.redis.hGet(`Lobby:${created.lobbyID}`, 'MmrRange'), '1000-3000');
+    assert.equal(JSON.parse(await e.redis.hGet(`Lobby:${created.lobbyID}`, 'Players'))[0].type, 'Admin');
+
+    // The id is not a credential: another user joining the shareable link stays a Player.
+    const guest = await e.authenticate(e.socket('ws2'), 2);
+    joinLobby(e.io, guest, e.redis);
+    await guest.handlers.join({lobbyID: created.lobbyID});
+    assert.equal(JSON.parse(await e.redis.hGet(`Lobby:${created.lobbyID}`, 'Players'))
+        .find(player => player.id === 2).type, 'Player');
+    await guest.handlers.join({lobbyID: created.lobbyID, type: 'Bot'});
+    assert.match(JSON.parse(e.events.at(-1).value).message, /Only the lobby admin/);
+});
+
+test('join on an unknown lobby is rejected instead of making the caller admin', async () => {
+    const e = environment(); await e.user(1);
+    const socket = await e.authenticate(e.socket('ws1'), 1);
+    joinLobby(e.io, socket, e.redis);
+    await socket.handlers.join({lobbyID: 'NOSUCHLOBBY'});
+    assert.equal(JSON.parse(e.events.at(-1).value).message, 'Lobby not found');
+    assert.equal(await e.redis.hGet('Lobby:NOSUCHLOBBY', 'Players'), null);
+});
+
+test('two users can create lobbies without colliding', async () => {
+    const e = environment(); await e.user(1); await e.user(2);
+    const first = await e.authenticate(e.socket('ws1'), 1);
+    const second = await e.authenticate(e.socket('ws2'), 2);
+    createLobby(e.io, first, e.redis);
+    createLobby(e.io, second, e.redis);
+    const one = await new Promise(resolve => first.handlers.createLobby({}, resolve));
+    const two = await new Promise(resolve => second.handlers.createLobby({}, resolve));
+    assert.notEqual(one.lobbyID, two.lobbyID);
+    assert.equal(await e.redis.hGet(`Lobby:${one.lobbyID}`, 'Admin'), '1');
+    assert.equal(await e.redis.hGet(`Lobby:${two.lobbyID}`, 'Admin'), '2');
 });
 
 test('simultaneous repeated clicks cannot create a matched pair', async () => {
@@ -150,7 +197,10 @@ test('pause rejects spectators, stops timer, resumes remainder and uses per-user
 });
 
 test('stale timers are ignored; timeouts skip turns until the game has been idle for the limit', async () => {
-    const e = environment(); await e.game(); await e.user(1); await e.user(2);
+    const e = environment(); await e.game();
+    // Four humans so each seat times out once before any timeout streak reaches the bot threshold.
+    await e.redis.hSet('Game:game', 'LobbyData', JSON.stringify({players: [1, 2, 3, 4], bots: [], readyPlayers: 4}));
+    for (let id = 1; id <= 4; id++) await e.user(id);
     let acks = 0; e.channel.ack = () => acks++;
     await listenForExpiredMessages(e.io, e.redis, e.channel);
     const fire = async () => {
@@ -162,20 +212,91 @@ test('stale timers are ignored; timeouts skip turns until the game has been idle
     await e.channel.consumer({content: Buffer.from(JSON.stringify({gameUUID: 'game', turnId: 0}))});
     assert.equal(await e.redis.hGet('Game:game', 'LastActionId'), '0');
     // Recent human activity: every timeout only skips the turn.
-    for (let i = 0; i < 6; i++) await fire();
+    for (let i = 0; i < 4; i++) await fire();
     assert.equal(await e.redis.hGet('Game:game', 'GameOver'), null);
-    assert.equal(await e.redis.hGet('Game:game', 'LastActionId'), '6');
+    assert.equal(await e.redis.hGet('Game:game', 'LastActionId'), '4');
+    assert.equal(JSON.parse(await e.redis.hGet('Game:game', 'LobbyData')).bots.length, 0);
     // No human move for longer than the limit: the next timeout ends the game.
     await e.redis.hSet('Game:game', 'LastMoveAt', String(Date.now() - idleGameTimeoutMs - 1000));
     const inserts = replayInserts().length;
     await fire();
     await endGame(e.io, e.redis, e.channel, 'game');
-    assert.equal(acks, 8);
-    // An abandoned game is not recorded and is removed from Redis.
+    assert.equal(acks, 6);
+    // An abandoned game without a human move is not recorded and is removed from Redis.
     assert.equal(await e.redis.exists('Game:game'), 0);
     assert.equal(await e.redis.exists('Game:game:Events'), 0);
     assert.equal(replayInserts().length, inserts);
     assert.deepEqual(e.events.filter(event => event.name === 'gameOver').map(event => event.value.reason), ['abandoned']);
+});
+
+test('repeated timeouts give the seat to a bot and a reconnect takes it back', async () => {
+    const e = environment(); await e.game(); await e.user(1); await e.user(2);
+    await listenForExpiredMessages(e.io, e.redis, e.channel);
+    const fire = async () => {
+        const turnId = Number(await e.redis.hGet('Game:game', 'TurnId'));
+        await e.channel.consumer({content: Buffer.from(JSON.stringify({gameUUID: 'game', turnId}))});
+    };
+    await e.redis.hSet('Game:game', 'LastMoveAt', String(Date.now()));
+    await e.redis.hSet('Game:game', 'TimeoutStreak:1', '1');   // second consecutive timeout
+    await setTimer(e.channel, e.redis, 'game', 30);
+    await fire();
+
+    const lobby = JSON.parse(await e.redis.hGet('Game:game', 'LobbyData'));
+    assert.equal(lobby.bots.length, 1);
+    assert.deepEqual(
+        [lobby.bots[0].id, lobby.bots[0].seatOf, lobby.bots[0].reason], ['bot-for-1', 1, 'timeout']);
+    assert.deepEqual(JSON.parse(await e.redis.hGet('Game:game', 'CurrentPlayer')).id, 'bot-for-1');
+    const listed = e.events.filter(event => event.name === 'playerList').at(-1).value;
+    assert.deepEqual(listed.map(player => player.id), ['bot-for-1', 2]);
+
+    // The player reconnects: the bot leaves the seat and the timeout streak is forgotten.
+    const socket = await e.authenticate(e.socket('ws1'), 1);
+    joinServer(e.io, socket, e.redis, e.channel);
+    const joined = await new Promise(resolve => socket.handlers.join({gameUUID: 'game'}, resolve));
+    assert.equal(joined.player, true);
+    const restored = JSON.parse(await e.redis.hGet('Game:game', 'LobbyData'));
+    assert.deepEqual(restored.bots, []);
+    assert.equal(await e.redis.hGet('Game:game', 'TimeoutStreak:1'), null);
+    assert.equal(JSON.parse(await e.redis.hGet('Game:game', 'CurrentPlayer')).id, 1);
+    const returned = e.events.filter(event => event.name === 'playerList').at(-1).value;
+    assert.deepEqual(returned.map(player => [player.id, player.type]), [[1, 'Player'], [2, 'Player']]);
+});
+
+test('a player absent after timeout substitutions is still in the replay and rated', async () => {
+    const e = environment(); await e.user(1);
+    // One human and three bots; only the last pair (bubbles 98 and 99) is still closed, so the bots
+    // finish the game in one turn after the human's seat is taken.
+    const found = Array.from({length: 98}, (_, i) => ({bubbleId: i, bubbleImg: Math.floor(i / 2) + 1}));
+    await e.redis.hSet('Game:game', {
+        LobbyData: JSON.stringify({
+            players: [1],
+            bots: ['bot-0', 'bot-1', 'bot-2'].map(id => ({id, username: id, type: 'Bot', lastSuccessfulAttempt: 0})),
+            readyPlayers: 1
+        }),
+        CurrentPlayer: JSON.stringify({id: 1, username: 'player1', type: 'Player', actionPoints: 2}),
+        GameArea: JSON.stringify(Array.from({length: 100}, (_, i) => Math.floor(i / 2) + 1)),
+        GamePaused: 'false', LastActionId: '0', LastMoveAt: String(Date.now()),
+        'TimeoutStreak:1': '1',   // the second consecutive timeout
+        'Action:0': JSON.stringify({openBubbles: found, requestedBubbles: {}})
+    });
+    await e.redis.expire('Game:game', 21600);
+    await listenForExpiredMessages(e.io, e.redis, e.channel);
+    await setTimer(e.channel, e.redis, 'game', 30);
+    const turnId = Number(await e.redis.hGet('Game:game', 'TurnId'));
+    const inserts = replayInserts().length;
+    await e.channel.consumer({content: Buffer.from(JSON.stringify({gameUUID: 'game', turnId}))});
+
+    const deadline = Date.now() + 20000;
+    while (replayInserts().length === inserts && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const insert = replayInserts().at(-1);
+    assert.ok(insert, 'the finished game is saved');
+    const players = JSON.parse(insert.params[4]);
+    const human = players.find(player => player.type === 'Player' && player.id === 1);
+    assert.ok(human, 'the player whose seat the bot took is in replay.players');
+    assert.equal(human.left, true);
+    assert.equal(e.events.filter(event => event.name === 'gameOver').at(-1).value.reason, 'completed');
 });
 
 test('chat is delivered while the game lock is held', async () => {
@@ -361,6 +482,43 @@ test('the game ends when every human player has left', async () => {
     assert.equal(await e.redis.exists('Game:game'), 0);
     assert.equal(replayInserts().length, inserts);
     assert.equal(e.events.filter(event => event.name === 'gameOver').length, 1);
+});
+
+test('an abandoned game with a human move is saved and published instead of dodging MMR', async () => {
+    const e = environment(); await e.game();
+    const token = await e.user(1);
+    // One person and three bots: leaving ends the game, but the move already played is kept.
+    await e.redis.hSet('Game:game', 'LobbyData', JSON.stringify({
+        players: [1],
+        bots: ['bot-0', 'bot-1', 'bot-2'].map(id => ({id, username: id, type: 'Bot', lastSuccessfulAttempt: 0})),
+        readyPlayers: 1
+    }));
+    const socket = await e.authenticate(e.socket('ws1'), 1);
+    openedBubble(e.io, socket, e.redis, e.channel);
+    leaveGame(e.io, socket, e.redis, e.channel);
+    const inserts = replayInserts().length;
+
+    // A matching pair keeps the turn, so no bot turn races with the leave.
+    await socket.handlers.sendOpenedBubble({token, gameUUID: 'game', bubbleId: 0});
+    await socket.handlers.sendOpenedBubble({token, gameUUID: 'game', bubbleId: 1});
+    await socket.handlers.leaveGame({token, gameUUID: 'game'});
+
+    const latest = e.events.filter(event => event.name === 'gameOver').at(-1);
+    assert.equal(latest.value.reason, 'abandoned');
+    assert.equal(replayInserts().length, inserts + 1);
+    const [uuid, , , , players, , events, summary] = replayInserts().at(-1).params;
+    assert.equal(uuid, 'game');
+    assert.deepEqual(JSON.parse(players).filter(player => player.type === 'Player')
+        .map(player => [player.id, player.left]), [[1, true]]);
+    const log = JSON.parse(events);
+    assert.ok(log.some(event => event.type === 'open' && event.player.type === 'Player'));
+    assert.deepEqual(log.at(-1), {...log.at(-1), type: 'end', reason: 'abandoned'});
+    assert.ok(JSON.parse(summary).pairs.some(entry => entry.player.id === 1 && entry.pairs === 1));
+    // Analytics rates it from the same event as a completed game.
+    const published = e.published.filter(event => event.exchange === 'game_events').at(-1);
+    assert.equal(published.key, 'game.completed');
+    assert.deepEqual(JSON.parse(published.content), {gameUUID: 'game'});
+    assert.equal(e.ttls.get('Game:game'), 600);
 });
 
 test('a completed game is saved as a replay with every move and kept briefly in Redis', async () => {

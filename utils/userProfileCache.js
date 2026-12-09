@@ -7,7 +7,13 @@ async function getCachedUserProfile(redisClient, userId) {
     if (cached) return JSON.parse(cached);
     const user = await fetchUserById(userId, postgresConfig);
     if (!user) throw new Error("User not found");
-    const profile = {id: user.id, username: user.username, mmr: user.mmr};
+    // The lock and verification flags are cached with the profile: a ban or a confirmation evicts
+    // this key, so the next handshake or join sees the new state.
+    const profile = {
+        id: user.id, username: user.username, mmr: user.mmr,
+        locked: user.is_account_non_locked === false,
+        emailVerified: user.email_verified !== false
+    };
     await redisClient.set(key, JSON.stringify(profile), {EX: 3600});
     return profile;
 }

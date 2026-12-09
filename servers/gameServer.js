@@ -33,6 +33,7 @@ async function startGameServer(app, options, redisClient, rabbitMQChannel, adapt
     io.use(rateLimit);
 
     io.on('connection', async socket => {
+        if (socket.data?.userId) socket.join(`user:${socket.data.userId}`);
         joinServer(io, socket, redisClient, rabbitMQChannel);
         disconnectServer(io, socket, redisClient);
         openedBubble(io, socket, redisClient, rabbitMQChannel);
