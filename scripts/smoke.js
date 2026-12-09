@@ -58,8 +58,9 @@ async function main() {
     const {token, profile} = await account();
     console.log('Registration, login and profile OK');
     const lobby = await connect(process.env.SMOKE_LOBBY_URL || 'http://localhost:8004', token);
-    const lobbyID = `${profile.username}#1000-3000`;
-    lobby.emit('join', {lobbyID});
+    const created = await new Promise(resolve => lobby.emit('createLobby', {}, resolve));
+    assert.equal(created.ok, true, `createLobby: ${JSON.stringify(created)}`);
+    const lobbyID = created.lobbyID;
     await event(lobby, 'playerList', list => JSON.parse(list.Players || '[]').length === 1);
     for (let count = 2; count <= 4; count++) {
         lobby.emit('join', {lobbyID, type: 'Bot'});
