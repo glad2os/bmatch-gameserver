@@ -1,0 +1,14 @@
+name: E2E
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    uses: glad2os/bmatch-deployment/.github/workflows/e2e.yml@master
+    with:
+      repo: ${{ github.event.repository.name }}
+      ref: ${{ github.event.pull_request.head.ref }}
