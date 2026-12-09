@@ -9,7 +9,7 @@ function getPool(config) {
     return pool;
 }
 async function fetchUserById(userId, config) {
-    const result = await getPool(config).query('SELECT id, username, mmr FROM users WHERE id = $1', [userId]);
+    const result = await getPool(config).query('SELECT id, username, mmr, is_account_non_locked, email_verified FROM users WHERE id = $1', [userId]);
     return result.rows[0];
 }
 async function setStatusById(userId, status, config) {

@@ -9,7 +9,8 @@
 //   timeout {player}                        - the turn timer ran out
 //   pause / resume {player}                 - a player paused or resumed the game
 //   leave   {player}                        - a player left the game early
-//   replace {player, by}                    - a bot takes the seat of a player who left
+//   replace {player, by}                    - a bot takes the seat of a player who left or timed out
+//   return  {player}                        - a player whose seat a timeout bot took is back
 //   debug   {player}                        - "debug end": every following turn is played automatically
 //   chat    {player, message}
 //   end     {reason}                        - 'completed' (all pairs found) or 'abandoned'

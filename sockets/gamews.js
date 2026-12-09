@@ -17,7 +17,7 @@ const {endGame} = require('../utils/endGameHandler');
 const {validateMove} = require('../gameLogic/validateMove');
 const {withGameLock} = require('../utils/gameLock');
 const {recordEvent, playerRef} = require('../utils/gameEvents');
-const {idleGameTimeoutMs} = require('../config/config');
+const {idleGameTimeoutMs, turnTimeoutsBeforeBot} = require('../config/config');
 const {socketUser, reply} = require('../utils/socketAuth');
 const {observeTurn, recordError} = require('../utils/metrics');
 
@@ -64,6 +64,66 @@ async function finishIfComplete(io, redisClient, channel, uuid) {
 }
 
 const botRunningKey = uuid => `Game:${uuid}:BotRunning`;
+const timeoutStreakField = userId => `TimeoutStreak:${userId}`;
+
+// A bot takes a human's seat. leaveGame also marks the player as gone; a timeout only covers the
+// seat, so the player can still reconnect and get it back (see restoreTimeoutSeat).
+async function addSubstitute(io, redisClient, uuid, userId, user, reason) {
+    const lobby = await getLobbyData(redisClient, uuid);
+    const id = `bot-for-${userId}`;
+    let substitute = lobby.bots.find(bot => bot.id === id);
+    if (!substitute) {
+        substitute = {
+            id, username: `${user.username} (bot)`, mmr: 0, type: 'Bot',
+            lastSuccessfulAttempt: 0, seatOf: userId, replaces: {type: 'Player', id: userId}, reason
+        };
+        lobby.bots.push(substitute);
+    } else {
+        substitute.reason = reason;
+    }
+    await redisClient.hSet(`Game:${uuid}`, 'LobbyData', JSON.stringify(lobby));
+    await recordEvent(redisClient, uuid, {
+        type: 'replace', player: {type: 'Player', id: userId}, by: {type: 'Bot', id: substitute.id}
+    });
+    io.to(uuid).emit('receiveMessage', {
+        message: reason === 'timeout'
+            ? `${user.username} is not responding, a bot takes the seat`
+            : `${user.username} left the game, a bot takes the seat`,
+        username: 'System'
+    });
+    io.to(uuid).emit('playerList', await getGamePlayers(redisClient, uuid));
+    return substitute;
+}
+
+// The player reconnected: take the timeout substitute off the seat and, if it was the bot's turn,
+// give that turn (and a fresh timer) back to the player.
+async function restoreTimeoutSeat(io, redisClient, channel, uuid, userId) {
+    const lobby = await getLobbyData(redisClient, uuid);
+    const index = lobby.bots.findIndex(bot => bot.seatOf === userId && bot.reason === 'timeout');
+    if (index === -1) return null;
+    const [substitute] = lobby.bots.splice(index, 1);
+    await redisClient.hSet(`Game:${uuid}`, 'LobbyData', JSON.stringify(lobby));
+    await redisClient.hDel(`Game:${uuid}`, timeoutStreakField(userId));
+    await recordEvent(redisClient, uuid, {type: 'return', player: {type: 'Player', id: userId}});
+    const players = await getGamePlayers(redisClient, uuid);
+    io.to(uuid).emit('playerList', players);
+    io.to(uuid).emit('receiveMessage', {
+        message: `${players.find(player => player.id === userId)?.username || 'The player'} is back, the seat is theirs again`,
+        username: 'System'
+    });
+
+    const current = await getCurrentGamePlayer(redisClient, uuid);
+    if (current && current.type === 'Bot' && current.id === substitute.id) {
+        const player = players.find(entry => entry.type === 'Player' && entry.id === userId);
+        if (player) {
+            await setCurrentGamePlayer(redisClient, uuid, player);
+            await recordEvent(redisClient, uuid, {type: 'turn', player: playerRef(player)});
+            io.to(uuid).emit('currentPlayer', player);
+            await continueTurn(io, redisClient, channel, uuid);
+        }
+    }
+    return substitute;
+}
 
 // Called only while holding the game lock. Bot turns are started in the background and take the
 // lock only for their own state changes; the lease also covers recovery after a restart.
@@ -183,6 +243,27 @@ async function listenForExpiredMessages(io, redisClient, channel) {
                     action.requestedBubbles = {};
                     await setAction(redisClient, uuid, pointer + 1, action);
                     await setActionPointer(redisClient, uuid, pointer + 1);
+
+                    // Repeated timeouts mean the player is probably gone (closed the tab): a bot
+                    // takes the seat so the table stops waiting 30 seconds on every one of their turns.
+                    const streak = await redisClient.hIncrBy(`Game:${uuid}`, timeoutStreakField(current.id), 1);
+                    if (streak >= turnTimeoutsBeforeBot) {
+                        const lobby = await getLobbyData(redisClient, uuid);
+                        if (!lobby.bots.some(bot => bot.seatOf === current.id && bot.reason === 'timeout')) {
+                            const user = await getUserFromRedisByUserId(redisClient, current.id);
+                            const substitute = await addSubstitute(io, redisClient, uuid, current.id, user, 'timeout');
+                            const players = await getGamePlayers(redisClient, uuid);
+                            const bot = players.find(player => player.type === 'Bot' && player.id === substitute.id);
+                            emitGameAction(io, uuid, action, action.openBubbles.length);
+                            if (bot) {
+                                await setCurrentGamePlayer(redisClient, uuid, bot);
+                                await recordEvent(redisClient, uuid, {type: 'turn', player: playerRef(bot)});
+                                io.to(uuid).emit('currentPlayer', bot);
+                                await continueTurn(io, redisClient, channel, uuid);
+                            }
+                            return;
+                        }
+                    }
                     const next = await setNextPlayer(redisClient, uuid, {UserId: current.id});
                     emitGameAction(io, uuid, action, action.openBubbles.length);
                     io.to(uuid).emit('currentPlayer', next);
@@ -209,10 +290,19 @@ function joinServer(io, socket, redisClient, channel) {
         const uuid = data.gameUUID;
         const userId = socket.data?.userId;
         try {
+            if (userId) {
+                const profile = await socketUser(redisClient, socket, {refresh: true});
+                if (profile?.locked) throw new Error('Account is banned');
+            }
             const result = await withGameLock(uuid, async () => {
                 if (!await redisClient.exists(`Game:${uuid}`)) throw new Error('Game not found');
                 await socket.join(uuid);
                 await linkUserWithWebSocket(redisClient, uuid, socket.id);
+                // A player whose seat a timeout bot took gets it back when they reconnect.
+                if (userId && await isActive(redisClient, uuid)
+                    && (await getLobbyData(redisClient, uuid)).players?.includes(Number(userId))) {
+                    await restoreTimeoutSeat(io, redisClient, channel, uuid, Number(userId));
+                }
                 const players = await getGamePlayers(redisClient, uuid);
                 io.to(uuid).emit('playerList', players);
                 const pointer = await getActionPointer(redisClient, uuid);
@@ -307,6 +397,7 @@ function openedBubble(io, socket, redisClient, channel) {
                     sender: current, serverTime: new Date().toISOString()
                 };
                 await redisClient.hSet(`Game:${uuid}`, 'LastMoveAt', String(Date.now()));
+                await redisClient.hDel(`Game:${uuid}`, timeoutStreakField(current.id));
                 current.actionPoints = points - 1;
                 let miss = false;
                 if (points === 1) {
@@ -491,16 +582,8 @@ function leaveGame(io, socket, redisClient, channel) {
                     return;
                 }
                 // Other people still play: a bot takes the seat so the game keeps all its players.
-                const substitute = {
-                    id: `bot-for-${userId}`, username: `${user.username} (bot)`, mmr: 0, type: 'Bot',
-                    lastSuccessfulAttempt: 0, seatOf: userId, replaces: {type: 'Player', id: userId}
-                };
-                if (!lobby.bots.some(bot => bot.id === substitute.id)) lobby.bots.push(substitute);
-                await redisClient.hSet(`Game:${uuid}`, 'LobbyData', JSON.stringify(lobby));
-                await recordEvent(redisClient, uuid, {type: 'replace', player: {type: 'Player', id: userId}, by: {type: 'Bot', id: substitute.id}});
-                io.to(uuid).emit('receiveMessage', {message: `${user.username} left the game, a bot takes the seat`, username: 'System'});
+                const substitute = await addSubstitute(io, redisClient, uuid, userId, user, 'leave');
                 const players = await getGamePlayers(redisClient, uuid);
-                io.to(uuid).emit('playerList', players);
                 if (!wasCurrent) return;
 
                 // Close the leaver's unfinished first pick; the bot plays the rest of the turn.
