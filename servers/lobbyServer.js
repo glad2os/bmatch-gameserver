@@ -5,7 +5,7 @@ const {socketAuth} = require('../utils/socketAuth');
 const {rateLimit} = require('../utils/rateLimit');
 const {findGame, startMatchmaking} = require('../sockets/matchmaking');
 const {corsOrigins} = require('../config/config');
-const { joinLobby, disconnectLobby, generateGame } = require("./../sockets/lobbyws");
+const { joinLobby, createLobby, disconnectLobby, generateGame } = require("./../sockets/lobbyws");
 const http = require("http");
 const useTLS = process.env.USE_TLS === 'true';
 
@@ -30,7 +30,9 @@ function startLobbyServer(app, options, redisClient, adapter) {
     io.use(rateLimit);
 
     io.on('connection', socket => {
+        if (socket.data?.userId) socket.join(`user:${socket.data.userId}`);
         joinLobby(io, socket, redisClient);
+        createLobby(io, socket, redisClient);
         disconnectLobby(io, socket, redisClient);
         generateGame(io, socket, redisClient);
         findGame(io, socket, redisClient);
